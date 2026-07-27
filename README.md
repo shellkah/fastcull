@@ -137,9 +137,10 @@ fastcull /path/to/shoot   # open a folder directly
 fastcull                  # no arg → startup screen, pick a folder interactively
 ```
 
-The source folder is scanned **flat** (non-recursive); pointing it at a folder
-with no shots (and no interrupted apply to recover) exits immediately with
-`no photos found in <path>` instead of opening an empty window. Work through
+The source folder is scanned **flat** (non-recursive). A folder with no shots
+(and no interrupted apply to recover) is refused with `no photos found in
+<path>` rather than opening an empty window — the first form above exits with
+that message, the startup screen shows it and stays open. Work through
 the shots, then press **`A`** to Apply — files are *moved* into per-tier bucket
 folders under a destination you choose (prefilled with `<source>/sorted`;
 **Choose…** opens a folder picker), with tags + rating written as XMP
