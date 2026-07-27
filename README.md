@@ -139,7 +139,10 @@ fastcull                  # no arg → startup screen, pick a folder interactive
 
 The source folder is scanned **flat** (non-recursive). Work through the shots,
 then press **`A`** to Apply — files are *moved* into per-tier bucket folders
-under a destination you choose, with tags + rating written as XMP sidecars.
+under a destination you choose (prefilled with `<source>/sorted`; **Choose…**
+opens a folder picker), with tags + rating written as XMP sidecars. When the
+move finishes the app returns to the startup screen with a summary, ready for
+the next shoot.
 
 ### Keys
 

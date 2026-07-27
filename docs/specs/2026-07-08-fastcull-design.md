@@ -139,8 +139,10 @@ resume freely.
 ### Apply
 Nothing touches disk until here.
 1. Choose a **destination folder** — any folder **except the source itself**.
-   A fresh subfolder of the source is allowed and gives in-place organizing
-   (`shoot/sorted/`).
+   The dialog opens prefilled with `<source>/sorted`, the in-place-organizing
+   default; the path stays editable and a **Choose…** button opens the same
+   native folder picker the startup screen uses. The preview below it
+   recomputes automatically as the destination changes *(rev 5)*.
 2. `plan` computes the operation list and shows a **preview**: counts per
    bucket (including rejects), collision resolutions, the number of
    **unrecognized files that stay behind** (videos, voice memos, …), and a
@@ -171,6 +173,14 @@ Nothing touches disk until here.
 unrecognized files (and the destination itself, if you chose a subfolder).
 Rejects sit in `00_rejected` for one last human glance — delete that folder by
 hand, or use the phase-2 opt-in. No duplication, no extra disk.
+
+**After Apply:** the session is over — its record now lives in the destination
+and the source no longer holds the shots. The app returns to the startup
+landing screen with a summary notice (amber if the apply reported a warning),
+ready for the next folder, rather than holding a filmstrip of files that have
+moved. A crash-recovery resume of the session's *own* interrupted apply ends
+the same way. Opening a folder with no shots and no interrupted apply to
+recover is refused with `no photos found in …` *(rev 5)*.
 
 Bucket names above are defaults, overridable by **CLI flags** (no config file
 in v1).

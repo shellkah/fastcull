@@ -207,14 +207,16 @@ Centered 520px column on the startup gradient.
 - Wordmark `fastcull` (Mono 600 22) + tagline (Build).
 - **Dropzone** (Build): dashed border `#34373d` 1.5px r-lg; `Open source folder…` button (`accent-primary` fill, Sans 600 13, `on-accent`); hint line `or drop a folder here · or: fastcull ~/shoots/…`.
 - **RECENT** list (Defer): label + 3 rows (path · N shots · `seen 60%`/`applied ✓`). No recents store in v1 — render the wordmark + dropzone; drop or stub the list.
+- Also the post-apply destination: a summary notice pill sits above the wordmark (`accent-confirm`, or `accent-warn` when the apply reported a warning) after a session ends, cleared when the next folder opens.
 
 ### 2b — Apply dialog · `screens/2b-apply-dialog.png` · Task 12
 Scrim + centered 560px `panel-dialog` r-xl, shadow `0 16px 50px/.6`. (Build.)
 - Title `Apply — move 2,000 shots` (Sans 600 15) + `nothing is deleted` (Mono 11 `label`).
-- `DESTINATION` label + inset field (`input-inset`, border-input) with `Browse…`; validity line green `✓ subfolder of source…` / red on error.
+- `DESTINATION` label + inset field (`input-inset`, border-input) with `Choose…`; hint line green (`will be created` / `merged, collisions auto-suffixed`) or red when refused (source folder itself, or not a folder).
 - **Per-bucket table**: 5 rows `dot + dir(110px) + note + count`, Mono 12, row separators `.05`.
 - Preview notes (Mono 11 `text-muted`): collisions → auto-suffix, unrecognized-stay-behind, existing-sidecar skips, and a green/red free-space line.
 - Footer: `Cancel` (secondary — transparent, border-btn, `text-muted`) + `Move 2,000 shots` (`accent-confirm` fill, `on-accent`). Confirm disabled unless preview ready & space ok.
+- The destination field is prefilled with `<source>/sorted` and pairs with a `Choose…` button (native folder picker). There is no *Compute preview* button: the bucket table recomputes on open, after a pick, and 350 ms after typing stops. The helper line under the field states what will happen to the path (created / merged into) or why it is refused.
 
 ### 2c — Apply in flight · `screens/2c-apply-progress.png` · Task 12
 Same modal frame, 520px. Title `Moving shots…` + `763 / 2,000`; `accent-confirm` progress bar (6px, r-sm);
@@ -240,9 +242,9 @@ dropdown** — matched prefix bolded in `accent-hi`, each row `term ……… co
 
 ### 2g — Toasts · `screens/2g-toasts.png` · (no current task — add small)
 Stacked `panel-toast` pills (r-lg, shadow `0 4px 16px/.5`), Mono 12: `filter ≥ Pick` (pick dot),
-`undo IMG_2046 → keep` (keep dot), `✓ session restored`, `✓ apply complete` (green-tinted border),
+`undo IMG_2046 → keep` (keep dot), `✓ session restored`,
 `✕ .fastcull.json was corrupt` (red-tinted border). (Optional — transient feedback for filter/undo/session/
-apply/corrupt events; cheap, recommended. Add as a small extra.)
+corrupt events; cheap, recommended. Add as a small extra.)
 
 ---
 
