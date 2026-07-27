@@ -840,7 +840,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let Some(startup) = startup_w.upgrade() else {
                         return;
                     };
-                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                    // set_parent: without a parent window id the portal has
+                    // nothing to be transient-for, and the WM is free to leave
+                    // the picker stacked behind (and unfocused under) us.
+                    let picked = rfd::FileDialog::new()
+                        .set_parent(&startup.window().window_handle())
+                        .pick_folder();
+                    if let Some(path) = picked {
                         match build_culling_ui(path, buckets.clone(), auto_advance) {
                             Ok(ui) => {
                                 if ui.app.show().is_ok() {
