@@ -534,6 +534,10 @@ pub fn wire_apply_dialog(
     session: Rc<RefCell<Session>>,
     buckets: [String; 5],
     applied: std::rc::Rc<std::cell::Cell<bool>>,
+    // Called once a successful apply has retired this session: `(notice, warn)`
+    // for the 2a landing. The shell owns what happens next (window swap); this
+    // module only reports the outcome.
+    on_applied: Rc<dyn Fn(String, bool)>,
 ) {
     // Feed the real resolved bucket names to the per-bucket table (index
     // order [rejected, rest, keep, picks, bests]) — the CLI may override
@@ -655,12 +659,13 @@ pub fn wire_apply_dialog(
         let session = session.clone();
         let progress_timer = progress_timer.clone();
         let applied = applied.clone();
+        let on_applied = on_applied.clone();
         let app_w = app.as_weak();
         app.on_apply_finished(move |ok, msg| {
             let Some(app) = app_w.upgrade() else { return };
             progress_timer.borrow_mut().take(); // dropping the Timer stops the polling
             app.set_apply_running(false);
-            app.set_dest_error(msg);
+            app.set_dest_error(msg.clone());
             if ok {
                 // Mirror the on-disk clear in the live session.
                 session.borrow_mut().pending_apply = None;
@@ -672,12 +677,12 @@ pub fn wire_apply_dialog(
                 // let main's autosave timer / exit-flush resurrect the
                 // retired source .fastcull.json.
                 applied.set(true);
-                // Toast (Task 9b, DESIGN §4 2g): shortened per the task brief
-                // rather than echoing the full "Applied: N shots, ..." message.
-                // tier-keep (code 1) is the closest available "confirm" dot —
-                // Toast only supports a leading dot, not 2g's per-message
-                // border tinting (kept out to stay a single reusable pill).
-                app.invoke_show_toast("✓ apply complete".into(), 1);
+                // Hand the shell the summary; it swaps back to the 2a landing.
+                // No toast on this path — the window that would render it is
+                // about to be hidden, and the landing notice says more.
+                let dest = PathBuf::from(app.get_dest_path().to_string());
+                let (notice, warn) = landing_notice(msg.as_ref(), &dest);
+                on_applied(notice, warn);
             }
         });
     }
@@ -816,6 +821,34 @@ pub fn crash_success_message(report: &ApplyReport, warning: &Option<String>) -> 
         // appended, never turned into a failure — the moves already happened.
         Some(w) => format!("{success}\n\nWarning: {w}"),
         None => success,
+    }
+}
+
+/// Format the 2a landing notice for a completed apply or resume, returning
+/// `(text, warn)`.
+///
+/// `summary` is the worker's already-formatted success message — "Applied: N
+/// shots, …" from `wire_apply_dialog`'s success branch or "Recovered: …" from
+/// `crash_success_message` — so the counts are worded in exactly one place.
+/// Both producers append an optional I3 relocation warning as a
+/// `"\n\nWarning: …"` tail; it is split off here so the destination line can
+/// sit directly under the counts and the warning stays last, and it sets the
+/// amber flag.
+pub fn landing_notice(summary: &str, dest: &Path) -> (String, bool) {
+    match summary.split_once("\n\nWarning:") {
+        Some((counts, warning)) => (
+            format!(
+                "✓ {}\n→ {}\n\nWarning:{}",
+                counts.trim_end(),
+                dest.display(),
+                warning
+            ),
+            true,
+        ),
+        None => (
+            format!("✓ {}\n→ {}", summary.trim_end(), dest.display()),
+            false,
+        ),
     }
 }
 
@@ -1775,6 +1808,37 @@ mod applyflow_tests {
         assert!(preview_allowed(&DestStatus::ResumeJournal(
             std::path::PathBuf::from("/tmp/.fastcull-apply.json")
         )));
+    }
+
+    #[test]
+    fn landing_notice_puts_the_destination_under_the_counts_and_flags_warnings() {
+        let dest = std::path::Path::new("/home/y/shoot/sorted");
+
+        let (text, warn) = landing_notice(
+            "Applied: 218 shots, 431 files moved, 218 sidecars written.",
+            dest,
+        );
+        assert_eq!(
+            text,
+            "✓ Applied: 218 shots, 431 files moved, 218 sidecars written.\n→ /home/y/shoot/sorted"
+        );
+        assert!(!warn);
+
+        // The I3 warning tail must survive: the window that renders it today is
+        // about to be hidden, so the landing is the only place it can be seen.
+        let report = ApplyReport {
+            moved_shots: 3,
+            moved_files: 5,
+            sidecars_written: 3,
+            stopped_at: None,
+        };
+        let summary = crash_success_message(&report, &Some("audit copy failed".to_string()));
+        let (text, warn) = landing_notice(&summary, dest);
+        assert!(warn);
+        assert!(text.starts_with(
+            "✓ Recovered: 3 shots, 5 files moved, 3 sidecars written.\n→ /home/y/shoot/sorted"
+        ));
+        assert!(text.ends_with("Warning: audit copy failed"));
     }
 }
 

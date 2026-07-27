@@ -127,7 +127,21 @@ impl ShellState {
         self: &Rc<Self>,
         path: std::path::PathBuf,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let ui = build_culling_ui(path, self.buckets.clone(), self.auto_advance)?;
+        let shell_w = Rc::downgrade(self);
+        let on_applied: Rc<dyn Fn(String, bool)> = Rc::new(move |notice, warn| {
+            let shell_w = shell_w.clone();
+            // Deferred one event-loop turn: `finish_session` DROPS the culling
+            // window, and this runs inside that very window's callback. The
+            // timer is owned by Slint, so it survives the drop.
+            // `invoke_from_event_loop` cannot be used here — it requires
+            // `Send`, and the shell is `Rc`/`RefCell` on the UI thread.
+            slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                if let Some(shell) = shell_w.upgrade() {
+                    shell.finish_session(&notice, warn);
+                }
+            });
+        });
+        let ui = build_culling_ui(path, self.buckets.clone(), self.auto_advance, on_applied)?;
         // Distinguish a window failure from a folder failure: the caller
         // prefixes "could not open folder", which would otherwise misreport a
         // compositor/platform error as a bad folder (the pre-shell picker arm
@@ -137,9 +151,35 @@ impl ShellState {
             .map_err(|e| format!("the culling window would not open: {e}"))?;
         let _ = self.startup.hide();
         self.startup.set_error("".into());
+        self.startup.set_notice("".into());
         let previous = self.current.borrow_mut().replace(ui);
         drop(previous); // after the RefCell borrow above has ended
         Ok(())
+    }
+
+    /// Retire the current culling session and return to the 2a landing with a
+    /// notice. SHOW BEFORE HIDE, as in `open_folder`.
+    ///
+    /// MUST NOT run from inside a callback of the window it drops — callers
+    /// schedule it with `slint::Timer::single_shot`.
+    fn finish_session(&self, notice: &str, warn: bool) {
+        let Some(ui) = self.current.borrow_mut().take() else {
+            return;
+        };
+        // No-op once `applied` is set (the session record lives in dest now);
+        // correct anyway for any future non-apply way out of a session.
+        flush_on_exit(&ui);
+        self.startup.set_notice(notice.into());
+        self.startup.set_notice_warn(warn);
+        self.startup.set_error("".into());
+        if self.startup.show().is_err() {
+            // The landing will not come up: keep the culling window rather
+            // than leaving zero visible windows, which would quit the loop.
+            *self.current.borrow_mut() = Some(ui);
+            return;
+        }
+        let _ = ui.app.hide();
+        drop(ui);
     }
 }
 
@@ -154,6 +194,7 @@ fn build_culling_ui(
     source: std::path::PathBuf,
     buckets: [String; 5],
     auto_advance: bool,
+    on_applied: Rc<dyn Fn(String, bool)>,
 ) -> Result<CullingUi, Box<dyn std::error::Error>> {
     // Startup: load-or-fresh, always rescan, reattach by stem.
     let prev = load_or_fresh(&source)?; // corrupt -> .bad + Ok(None), reported by core
@@ -753,7 +794,13 @@ fn build_culling_ui(
     }
 
     // Apply dialog callbacks are wired in Task 12 (applyflow).
-    applyflow::wire_apply_dialog(&app, session.clone(), buckets, applied.clone());
+    applyflow::wire_apply_dialog(
+        &app,
+        session.clone(),
+        buckets,
+        applied.clone(),
+        on_applied.clone(),
+    );
 
     // Crash-recovery startup screen (Task A3, DESIGN.md §4 2d): shown
     // INSTEAD of the culling view when `find_startup_crash` (above) found a
