@@ -99,6 +99,44 @@ fn modal_owns_input(crash_open: bool, apply_open: bool, help_open: bool) -> bool
     crash_open || apply_open || help_open
 }
 
+/// Owns the two top-level windows and the swap between them: the 2a landing
+/// and, when a folder is open, the culling window. Both launch paths (a CLI
+/// source argument and the landing's folder picker) go through `open_folder`,
+/// so returning to the landing works from either — before this, the CLI arm
+/// had no landing window at all and could only ever cull one folder.
+struct ShellState {
+    startup: StartupWindow,
+    current: RefCell<Option<CullingUi>>,
+    buckets: [String; 5],
+    auto_advance: bool,
+}
+
+impl ShellState {
+    /// Scan `path` and swap the culling window in.
+    ///
+    /// SHOW BEFORE HIDE: `slint::run_event_loop` quits when the last window
+    /// closes and hiding counts as closing, so there must never be a moment
+    /// with no visible window. The previous session is dropped only after the
+    /// new one is up — dropping a `CullingUi` frees its 512 MB decode cache and
+    /// closes its decode channel, which is what makes the three worker threads
+    /// exit (`pipeline.rs`: "channel closed -> exit").
+    ///
+    /// Takes `&Rc<Self>` because a later task hands the built UI a weak
+    /// self-reference for the post-apply return.
+    fn open_folder(
+        self: &Rc<Self>,
+        path: std::path::PathBuf,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let ui = build_culling_ui(path, self.buckets.clone(), self.auto_advance)?;
+        ui.app.show()?;
+        let _ = self.startup.hide();
+        self.startup.set_error("".into());
+        let previous = self.current.borrow_mut().replace(ui);
+        drop(previous); // after the RefCell borrow above has ended
+        Ok(())
+    }
+}
+
 /// Build the culling UI for `source`: load-or-fresh, scan, reattach, crash
 /// detection/routing (Task A3's 2d panel), the `AppWindow`, all event-loop
 /// wiring (decode pipeline, key dispatch, filmstrip clicks, tag entry, apply
@@ -816,64 +854,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("warning: could not install SIGTERM/SIGINT clean-flush handler: {e}");
     }
 
-    match cli.source {
-        Some(source) => {
-            // CLI-arg fast path — unchanged behavior.
-            let ui = build_culling_ui(source, buckets, auto_advance)?;
-            ui.app.show()?;
-            slint::run_event_loop()?;
-            flush_on_exit(&ui);
-        }
-        None => {
-            // 2a startup landing (DESIGN.md §4 2a, Task B): no CLI source
-            // given — show the wordmark + dropzone and let the native folder
-            // picker (rfd — xdg-desktop-portal on Linux, AppKit on macOS)
-            // choose one, then build the SAME culling UI the fast path
-            // builds and hide the
-            // startup window. `ui_holder` survives the closure so the
-            // exit-flush below can still reach the session if a folder was
-            // ever opened.
-            let startup = StartupWindow::new()?;
-            let ui_holder: Rc<RefCell<Option<CullingUi>>> = Rc::new(RefCell::new(None));
+    // One shell for both entry paths (Task B + post-apply return): the landing
+    // window always exists, even when a CLI source argument goes straight into
+    // culling, so a finished session has somewhere to return to.
+    let shell = Rc::new(ShellState {
+        startup: StartupWindow::new()?,
+        current: RefCell::new(None),
+        buckets,
+        auto_advance,
+    });
+
+    {
+        let shell_w = Rc::downgrade(&shell);
+        let startup_w = shell.startup.as_weak();
+        shell.startup.on_open_folder(move || {
+            let (Some(shell), Some(startup)) = (shell_w.upgrade(), startup_w.upgrade()) else {
+                return;
+            };
+            // set_parent: without a parent window id the portal has nothing to
+            // be transient-for, and the WM is free to leave the picker stacked
+            // behind (and unfocused under) us.
+            let picked = rfd::FileDialog::new()
+                .set_parent(&startup.window().window_handle())
+                .pick_folder();
+            // No selection (dialog cancelled) — stay on the startup screen,
+            // no error to show.
+            if let Some(path) = picked
+                && let Err(e) = shell.open_folder(path)
             {
-                let ui_holder = ui_holder.clone();
-                let startup_w = startup.as_weak();
-                let buckets = buckets.clone();
-                startup.on_open_folder(move || {
-                    let Some(startup) = startup_w.upgrade() else {
-                        return;
-                    };
-                    // set_parent: without a parent window id the portal has
-                    // nothing to be transient-for, and the WM is free to leave
-                    // the picker stacked behind (and unfocused under) us.
-                    let picked = rfd::FileDialog::new()
-                        .set_parent(&startup.window().window_handle())
-                        .pick_folder();
-                    if let Some(path) = picked {
-                        match build_culling_ui(path, buckets.clone(), auto_advance) {
-                            Ok(ui) => {
-                                if ui.app.show().is_ok() {
-                                    let _ = startup.hide();
-                                    *ui_holder.borrow_mut() = Some(ui);
-                                } else {
-                                    startup.set_error("could not open the culling window".into());
-                                }
-                            }
-                            Err(e) => {
-                                startup.set_error(format!("could not open folder: {e}").into());
-                            }
-                        }
-                    }
-                    // No selection (dialog cancelled) — stay on the startup
-                    // screen, no error to show.
-                });
+                startup.set_error(format!("could not open folder: {e}").into());
             }
-            startup.show()?;
-            slint::run_event_loop()?;
-            if let Some(ui) = ui_holder.borrow().as_ref() {
-                flush_on_exit(ui);
-            }
-        }
+        });
+    }
+
+    match cli.source {
+        // CLI-arg fast path: a folder that cannot be opened stays a hard error
+        // exit rather than dropping into the landing, so scripted use fails loudly.
+        Some(source) => shell.open_folder(source)?,
+        None => shell.startup.show()?,
+    }
+    slint::run_event_loop()?;
+    if let Some(ui) = shell.current.borrow().as_ref() {
+        flush_on_exit(ui);
     }
     Ok(())
 }
