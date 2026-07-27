@@ -476,7 +476,8 @@ fn preview_allowed(status: &DestStatus) -> bool {
 }
 
 /// Compute the plan preview for the dialog's current destination and push it
-/// onto the UI. Callers gate on `preview_allowed` first.
+/// onto the UI. Callers gate on `preview_allowed` first — the debounced
+/// caller re-checks at fire time, not only when it schedules.
 fn refresh_preview(app: &AppWindow, session: &Session, buckets: &[String; 5]) {
     let dest = PathBuf::from(app.get_dest_path().to_string());
     let (_planned, preview) = compute_preview(session, &dest, buckets);
@@ -559,7 +560,11 @@ pub fn wire_apply_dialog(
             let source = session.borrow().source_dir.clone();
             let status = refresh_dest_state(&app, &source, &PathBuf::from(dest_str.to_string()));
             if !preview_allowed(&status) {
-                return; // nothing to debounce; the field is already red
+                // Cancel a compute still pending from an earlier keystroke —
+                // the field is red now, so its result could only contradict
+                // what the user is looking at.
+                preview_debounce.stop();
+                return;
             }
             let app_w = app_w.clone();
             let session = session.clone();
@@ -570,7 +575,17 @@ pub fn wire_apply_dialog(
                 move || {
                     let Some(app) = app_w.upgrade() else { return };
                     let s = session.borrow();
-                    refresh_preview(&app, &s, &buckets);
+                    // Re-validate AT FIRE TIME, not only when this was
+                    // scheduled: during the 350 ms window the destination can
+                    // have been refused, or replaced by the `Choose…` picker
+                    // (whose handler does not own this timer). Without this
+                    // check the fired compute would re-enable `preview-ready`
+                    // — and with it the "Move shots" button — for a dest the
+                    // gate just refused.
+                    let dest = PathBuf::from(app.get_dest_path().to_string());
+                    if preview_allowed(&dest_status(&s.source_dir, &dest)) {
+                        refresh_preview(&app, &s, &buckets);
+                    }
                 },
             );
         });
