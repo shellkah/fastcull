@@ -826,7 +826,7 @@ fn build_culling_ui(
             }
         }
         app.set_crash_open(true);
-        applyflow::wire_crash_recovery(&app, session.clone(), applied.clone(), crash);
+        applyflow::wire_crash_recovery(&app, session.clone(), applied.clone(), crash, on_applied);
     }
 
     // Debounced autosave: flush the dirty flag at most every 2s, off the hot

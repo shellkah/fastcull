@@ -852,6 +852,31 @@ pub fn landing_notice(summary: &str, dest: &Path) -> (String, bool) {
     }
 }
 
+/// What `wire_crash_recovery`'s completion sink must do with a finished resume
+/// — extracted from the closure so the three-way routing is unit-testable
+/// without a Slint event loop, the convention `crash_success_message` and
+/// `modal_owns_input` already set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashOutcome {
+    /// The resume failed: keep the 2d panel open, showing the report.
+    ShowFailure,
+    /// OUR OWN interrupted apply finished (breadcrumb channel): the source is
+    /// empty now, so the session ends on the 2a landing.
+    EndSession,
+    /// Someone else's apply finished (source-dir probe: the source was itself
+    /// a prior run's destination). The current session is untouched — keep
+    /// culling it.
+    ResumeCulling,
+}
+
+pub fn crash_outcome(ok: bool, from_breadcrumb: bool) -> CrashOutcome {
+    match (ok, from_breadcrumb) {
+        (false, _) => CrashOutcome::ShowFailure,
+        (true, true) => CrashOutcome::EndSession,
+        (true, false) => CrashOutcome::ResumeCulling,
+    }
+}
+
 /// Wire the 2d crash-recovery startup screen (Task A3, DESIGN.md §4 2d):
 /// show-report / resume / completion. Resume reuses `resume_on_worker` (A2)
 /// — the SAME shared executor the Apply dialog's resume arm calls — so the
@@ -865,6 +890,9 @@ pub fn wire_crash_recovery(
     session: Rc<RefCell<Session>>,
     applied: Rc<Cell<bool>>,
     crash: crate::startup::CrashInfo,
+    // Same sink `wire_apply_dialog` gets: a recovered apply of OUR OWN shoot
+    // ends the session exactly like a dialog apply does.
+    on_applied: Rc<dyn Fn(String, bool)>,
 ) {
     // Show report: render `journal_report` on demand (empty until clicked).
     {
@@ -893,32 +921,37 @@ pub fn wire_crash_recovery(
         let applied = applied.clone();
         let poll_timer = poll_timer.clone();
         let crash = crash.clone();
+        let on_applied = on_applied.clone();
         let app_w = app.as_weak();
         app.on_crash_finished(move |ok, msg| {
             let Some(app) = app_w.upgrade() else { return };
             poll_timer.borrow_mut().take(); // dropping the Timer stops the polling
             app.set_crash_resuming(false);
-            if ok {
-                app.set_crash_open(false); // drop into culling
-                if crash.from_breadcrumb {
+            match crash_outcome(ok, crash.from_breadcrumb) {
+                CrashOutcome::ShowFailure => {
+                    // Keep the panel open so the user sees why it failed and can
+                    // retry (Resume apply again) or quit.
+                    app.set_crash_report(msg);
+                    app.set_crash_report_open(true);
+                }
+                CrashOutcome::EndSession => {
+                    app.set_crash_open(false);
                     // This shoot's own apply just completed: mirror the
                     // on-disk breadcrumb clear in the live session, and — I-1
                     // style — do not let main's autosave timer / exit-flush
                     // resurrect the now-retired source `.fastcull.json`; the
-                    // audit record lives in `dest`.
+                    // audit record lives in `dest`. The source is empty now, so
+                    // the culling view behind this panel would be a zombie —
+                    // end the session on the landing, like a dialog apply.
                     session.borrow_mut().pending_apply = None;
                     applied.set(true);
+                    let (notice, warn) = landing_notice(msg.as_ref(), &crash.dest);
+                    on_applied(notice, warn);
                 }
-                // NOT from_breadcrumb: a source-dir-probe crash (source was a
-                // prior run's DESTINATION) — the current session is not that
-                // apply, so `applied` stays false and the user keeps culling
-                // the source normally. Toast either way.
-                app.invoke_show_toast("✓ recovery complete".into(), 1);
-            } else {
-                // Keep the panel open so the user sees why it failed and can
-                // retry (Resume apply again) or quit.
-                app.set_crash_report(msg);
-                app.set_crash_report_open(true);
+                CrashOutcome::ResumeCulling => {
+                    app.set_crash_open(false); // drop into culling
+                    app.invoke_show_toast("✓ recovery complete".into(), 1);
+                }
             }
         });
     }
@@ -1808,6 +1841,18 @@ mod applyflow_tests {
         assert!(preview_allowed(&DestStatus::ResumeJournal(
             std::path::PathBuf::from("/tmp/.fastcull-apply.json")
         )));
+    }
+
+    #[test]
+    fn crash_outcome_routes_failure_our_own_apply_and_someone_elses() {
+        assert_eq!(crash_outcome(false, true), CrashOutcome::ShowFailure);
+        assert_eq!(crash_outcome(false, false), CrashOutcome::ShowFailure);
+        // Breadcrumb == this session's OWN apply: the source it was culling is
+        // empty now, so the session is over and the landing takes over.
+        assert_eq!(crash_outcome(true, true), CrashOutcome::EndSession);
+        // Source-dir probe == the source was a prior run's destination; that
+        // apply is not ours, so culling continues.
+        assert_eq!(crash_outcome(true, false), CrashOutcome::ResumeCulling);
     }
 
     #[test]
