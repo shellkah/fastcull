@@ -1,7 +1,7 @@
 # FastCull — Design Spec
 
 **Date:** 2026-07-08
-**Status:** Draft — rev 4 (2026-07-10: §8 `Published` journal state closes the cross-FS publish→unlink resume ambiguity, malformed journals refused gracefully, bucket-dir fsyncs make sidecar publishes durable before journal removal; rev 3 2026-07-09: §8 cross-FS durability ordering fixed, journal lifecycle + resume reconciliation specified, in-flight-apply breadcrumb added; rev 2 folded v1 review feedback)
+**Status:** Draft — rev 5 (2026-07-27: the Apply dialog's destination now defaults to `<source>/sorted` with a `Choose…` folder picker and an automatic preview; a completed Apply — or a recovery of the session's own interrupted Apply — returns to the startup screen; rev 4 2026-07-10: §8 `Published` journal state closes the cross-FS publish→unlink resume ambiguity, malformed journals refused gracefully, bucket-dir fsyncs make sidecar publishes durable before journal removal; rev 3 2026-07-09: §8 cross-FS durability ordering fixed, journal lifecycle + resume reconciliation specified, in-flight-apply breadcrumb added; rev 2 folded v1 review feedback)
 **Author:** Yoann (with Claude)
 
 ---
@@ -338,6 +338,9 @@ gold = best, red = reject.
   mode loses data.
 - Destination = the source folder itself → detected and refused (a subfolder
   is fine).
+- Source folder has no shots and no interrupted apply to recover → refused
+  with `no photos found in …` (a folder with a crashed-apply journal still
+  opens, so the recovery panel stays reachable).
 - Shot already has a sidecar + new tags to write → sidecar carried untouched,
   tag-write skipped and reported (merge is phase 2).
 - Corrupt `.fastcull.json` → renamed to `.bad`, fresh session, reported.
@@ -416,7 +419,8 @@ gold = best, red = reject.
 | Residual naming | "Culled" → "Rest" — *culled* reads as *rejected*; `01_culled` would invite a mistaken `rm` later *(rev 2)* |
 | Timing | Batch; decisions in memory + resumable sidecar; Apply commits |
 | Reject meaning | rev 1: permanently deleted on Apply after confirm → **rev 2: moved to `00_rejected`; v1 never unlinks; permanent delete is a phase-2 opt-in.** Rationale: reuses the safe-move engine, removes all irreversible ops from v1, collapses the moves-before-deletes machinery |
-| Output location | New destination folder chosen at Apply — anywhere except the source root itself; a source subfolder enables in-place organizing *(rev 2)* |
+| Output location | New destination folder chosen at Apply — anywhere except the source root itself; a source subfolder enables in-place organizing *(rev 2)*. The dialog now prefills `<source>/sorted` and offers a `Choose…` native folder picker *(rev 5)* |
+| Post-apply return | A completed Apply ends the session and returns to the startup screen with a summary notice, instead of leaving the culling view pointed at moved files; a crash-recovery resume of the session's own interrupted Apply ends the same way *(rev 5)* |
 | Output op | **Move** (safe), not copy — source consumed, no duplication |
 | Tags output | XMP `dc:subject` sidecars |
 | Rating output | Tier → `xmp:Rating` {Keep 3, Pick 4, Best 5, Reject −1} in v1 — the sidecar writer exists anyway; −1 is the Bridge/darktable reject convention *(rev 2)* |

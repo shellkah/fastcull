@@ -212,11 +212,10 @@ Centered 520px column on the startup gradient.
 ### 2b — Apply dialog · `screens/2b-apply-dialog.png` · Task 12
 Scrim + centered 560px `panel-dialog` r-xl, shadow `0 16px 50px/.6`. (Build.)
 - Title `Apply — move 2,000 shots` (Sans 600 15) + `nothing is deleted` (Mono 11 `label`).
-- `DESTINATION` label + inset field (`input-inset`, border-input) with `Choose…`; hint line green (`will be created` / `merged, collisions auto-suffixed`) or red when refused (source folder itself, or not a folder).
+- `DESTINATION` label + inset field (`input-inset`, border-input), prefilled with `<source>/sorted` and paired with a `Choose…` button (native folder picker); the hint line below is green when the path will be created/merged, red when refused (source folder itself, or not a folder). There is no manual preview button — the bucket table recomputes automatically on open, after a `Choose…` pick, and 350 ms after typing stops.
 - **Per-bucket table**: 5 rows `dot + dir(110px) + note + count`, Mono 12, row separators `.05`.
 - Preview notes (Mono 11 `text-muted`): collisions → auto-suffix, unrecognized-stay-behind, existing-sidecar skips, and a green/red free-space line.
 - Footer: `Cancel` (secondary — transparent, border-btn, `text-muted`) + `Move 2,000 shots` (`accent-confirm` fill, `on-accent`). Confirm disabled unless preview ready & space ok.
-- The destination field is prefilled with `<source>/sorted` and pairs with a `Choose…` button (native folder picker). There is no *Compute preview* button: the bucket table recomputes on open, after a pick, and 350 ms after typing stops. The helper line under the field states what will happen to the path (created / merged into) or why it is refused.
 
 ### 2c — Apply in flight · `screens/2c-apply-progress.png` · Task 12
 Same modal frame, 520px. Title `Moving shots…` + `763 / 2,000`; `accent-confirm` progress bar (6px, r-sm);
@@ -242,9 +241,10 @@ dropdown** — matched prefix bolded in `accent-hi`, each row `term ……… co
 
 ### 2g — Toasts · `screens/2g-toasts.png` · (no current task — add small)
 Stacked `panel-toast` pills (r-lg, shadow `0 4px 16px/.5`), Mono 12: `filter ≥ Pick` (pick dot),
-`undo IMG_2046 → keep` (keep dot), `✓ session restored`,
-`✕ .fastcull.json was corrupt` (red-tinted border). (Optional — transient feedback for filter/undo/session/
-corrupt events; cheap, recommended. Add as a small extra.)
+`undo IMG_2046 → keep` (keep dot), `✓ session restored`, `✓ recovery complete` (keep dot — fired
+when a crash-recovery resume finishes someone else's interrupted apply and culling continues),
+`✕ .fastcull.json was corrupt` (red-tinted border). (Optional — transient feedback for
+filter/undo/session/recovery/corrupt events; cheap, recommended. Add as a small extra.)
 
 ---
 

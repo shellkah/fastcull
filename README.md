@@ -137,12 +137,14 @@ fastcull /path/to/shoot   # open a folder directly
 fastcull                  # no arg → startup screen, pick a folder interactively
 ```
 
-The source folder is scanned **flat** (non-recursive). Work through the shots,
-then press **`A`** to Apply — files are *moved* into per-tier bucket folders
-under a destination you choose (prefilled with `<source>/sorted`; **Choose…**
-opens a folder picker), with tags + rating written as XMP sidecars. When the
-move finishes the app returns to the startup screen with a summary, ready for
-the next shoot.
+The source folder is scanned **flat** (non-recursive); pointing it at a folder
+with no shots (and no interrupted apply to recover) exits immediately with
+`no photos found in <path>` instead of opening an empty window. Work through
+the shots, then press **`A`** to Apply — files are *moved* into per-tier bucket
+folders under a destination you choose (prefilled with `<source>/sorted`;
+**Choose…** opens a folder picker), with tags + rating written as XMP
+sidecars. When the move finishes the app returns to the startup screen with a
+summary, ready for the next shoot.
 
 ### Keys
 
@@ -182,7 +184,7 @@ Macs and Windows are not supported.
 ## Development
 
 ```sh
-cargo test --workspace        # 292 tests
+cargo test --workspace        # 299 tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
