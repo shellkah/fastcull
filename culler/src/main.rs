@@ -99,6 +99,13 @@ fn modal_owns_input(crash_open: bool, apply_open: bool, help_open: bool) -> bool
     crash_open || apply_open || help_open
 }
 
+/// A folder with no shots is only worth opening when there is a crashed apply
+/// to recover there — otherwise the culling window comes up blank, which is
+/// exactly what re-opening a shoot right after applying it would produce.
+fn refuse_empty(no_shots: bool, crash: bool) -> bool {
+    no_shots && !crash
+}
+
 /// Owns the two top-level windows and the swap between them: the 2a landing
 /// and, when a folder is open, the culling window. Both launch paths (a CLI
 /// source argument and the landing's folder picker) go through `open_folder`,
@@ -223,6 +230,10 @@ fn build_culling_ui(
         );
     }
     let startup_crash = scan.crash; // Option<CrashInfo>, handled after the app is built
+
+    if refuse_empty(session.shots.is_empty(), startup_crash.is_some()) {
+        return Err(format!("no photos found in {}", source.display()).into());
+    }
 
     let app = AppWindow::new()?;
     let session = Rc::new(RefCell::new(session));
@@ -967,5 +978,22 @@ mod modal_owns_input_tests {
         assert!(modal_owns_input(true, false, false));
         assert!(modal_owns_input(false, true, false));
         assert!(modal_owns_input(false, false, true));
+    }
+}
+
+#[cfg(test)]
+mod open_guard_tests {
+    use super::*;
+
+    #[test]
+    fn empty_folder_opens_only_when_there_is_a_crash_to_recover() {
+        // The blank-window case: re-opening a shoot right after applying it.
+        assert!(refuse_empty(true, false));
+        // A crashed apply must still open even with zero shots, or the 2d
+        // recovery panel becomes unreachable.
+        assert!(!refuse_empty(true, true));
+        // Anything with shots opens.
+        assert!(!refuse_empty(false, false));
+        assert!(!refuse_empty(false, true));
     }
 }
