@@ -882,9 +882,11 @@ pub fn crash_outcome(ok: bool, from_breadcrumb: bool) -> CrashOutcome {
 /// — the SAME shared executor the Apply dialog's resume arm calls — so the
 /// healing logic exists exactly once; this function only adds the 200ms
 /// journal-count poll (a thin progress reader) and the completion routing
-/// specific to the startup screen (drop into culling vs. stay open on
-/// failure, breadcrumb-clear + `applied` guard only when the crash was OUR
-/// OWN apply).
+/// specific to the startup screen, via `crash_outcome`: OUR OWN apply just
+/// emptied this source, so resuming it ends the session on the 2a landing
+/// (Task 6) exactly like a dialog apply; someone else's apply (source-dir
+/// probe) leaves the current session untouched and drops back into culling;
+/// a failure leaves the panel open with its report.
 pub fn wire_crash_recovery(
     app: &AppWindow,
     session: Rc<RefCell<Session>>,
