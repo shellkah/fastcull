@@ -10,6 +10,7 @@ import { Theme } from "theme.slint";
 export component ApplyDialog inherits Rectangle {
     in-out property <string> dest;
     in property <string> dest-error;
+    in property <string> dest-hint;
     in property <bool> preview-ready;
     in property <ApplyPreviewUi> preview;
     // True once a crashed journal is detected at `dest` (Task 12 amendment E,
@@ -122,11 +123,12 @@ export component ApplyDialog inherits Rectangle {
                 color: Theme.danger;
                 wrap: word-wrap;
             }
-            if root.dest-error == "" && root.dest != "": Text {
-                text: "subfolder of source is allowed";
+            if root.dest-hint != "": Text {
+                text: root.dest-hint;
                 font-family: Theme.font-mono;
                 font-size: 11px;
                 color: Theme.accent-confirm;
+                wrap: word-wrap;
             }
 
             preview-btn := Rectangle {

@@ -100,6 +100,10 @@ export component AppWindow inherits Window {
     in-out property <bool> apply-open: false;
     in-out property <string> dest-path;
     in property <string> dest-error;
+    // Green helper line under the dest field — what will happen to the typed
+    // path (created / merged into). Set from `applyflow::refresh_dest_state`
+    // alongside `dest-error`; exactly one of the two is ever non-empty.
+    in property <string> dest-hint;
     in property <bool> preview-ready;
     in property <ApplyPreviewUi> preview;
     // Set from Rust (`applyflow::wire_apply_dialog`'s dest-changed handler)
@@ -113,6 +117,10 @@ export component AppWindow inherits Window {
     in-out property <bool> apply-running;
     in property <string> apply-progress;
     callback dest-changed(string);
+    // Fired by `A` (main.rs `Action::OpenApply`). Rust prefills the default
+    // destination, validates it and opens the dialog — so the prefill and the
+    // dialog's other entry points share one code path in `applyflow`.
+    callback open-apply-dialog();
     callback apply-refresh();
     callback apply-confirmed();
     callback apply-cancelled();
@@ -248,6 +256,7 @@ export component AppWindow inherits Window {
         if root.apply-open: ApplyDialog {
             dest <=> root.dest-path;
             dest-error: root.dest-error;
+            dest-hint: root.dest-hint;
             preview-ready: root.preview-ready;
             preview: root.preview;
             resume-mode: root.resume-mode;

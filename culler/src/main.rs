@@ -524,7 +524,10 @@ fn build_culling_ui(
                     app.invoke_tag_changed(prefill.into());
                 }
                 Action::OpenApply => {
-                    app.set_apply_open(true);
+                    // Prefill + validate + open, all in `applyflow`'s handler —
+                    // the dialog's state belongs with the rest of its wiring,
+                    // not in the key dispatcher.
+                    app.invoke_open_apply_dialog();
                 }
                 Action::ForceSave => {
                     // Ctrl+S: immediate, and the debounce flag is satisfied.

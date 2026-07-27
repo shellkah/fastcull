@@ -93,6 +93,56 @@ pub fn dest_is_source_root(source: &Path, dest: &Path) -> bool {
     }
 }
 
+/// Default destination folder name the Apply dialog prefills: `<source>/sorted`
+/// — the in-place-organizing layout spec §6 names ("a fresh subfolder of the
+/// source is allowed and gives in-place organizing"). NOT the source root,
+/// which stays refused (§10).
+pub const DEFAULT_DEST_NAME: &str = "sorted";
+
+/// The Apply dialog's prefilled destination for `source`.
+pub fn default_dest(source: &Path) -> PathBuf {
+    source.join(DEFAULT_DEST_NAME)
+}
+
+/// What the Apply dialog should say about a typed or picked destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DestStatus {
+    /// Nothing typed yet — no hint, no error, nothing to preview.
+    Empty,
+    /// The source root itself — refused (spec §10).
+    SourceRoot,
+    /// Exists and is not a directory: `apply`'s `mkdir_p` could never create it.
+    NotADirectory,
+    /// An interrupted apply's journal is sitting there (carries its path, so
+    /// the caller renders the report without probing the disk a second time).
+    ResumeJournal(PathBuf),
+    /// An existing folder — a re-apply merges into it, collisions auto-suffixed.
+    Existing,
+    /// Does not exist yet — `apply` creates it.
+    Fresh,
+}
+
+/// Classify `dest` for the Apply dialog. Order is load-bearing: the source-root
+/// refusal outranks everything, then a path that could never be created, then a
+/// crashed journal (which turns Confirm into Resume) ahead of the plain
+/// "existing folder" reading.
+pub fn dest_status(source: &Path, dest: &Path) -> DestStatus {
+    if dest.as_os_str().is_empty() {
+        return DestStatus::Empty;
+    }
+    if dest_is_source_root(source, dest) {
+        return DestStatus::SourceRoot;
+    }
+    if dest.exists() && !dest.is_dir() {
+        return DestStatus::NotADirectory;
+    }
+    match find_crashed_apply(dest) {
+        Some(journal) => DestStatus::ResumeJournal(journal),
+        None if dest.is_dir() => DestStatus::Existing,
+        None => DestStatus::Fresh,
+    }
+}
+
 /// Detect an interrupted apply: any journal left in `dir` by a prior run.
 /// Journal PRESENCE = incomplete run (spec §8 rev 4): success removes the
 /// journal only after the sidecar-dir durability pass, so even an all-`Done`
@@ -522,6 +572,42 @@ mod startup_tests {
         assert!(!dest_is_source_root(src, &sub)); // subfolder -> allowed
         let elsewhere = tmp.path().parent().unwrap();
         assert!(!dest_is_source_root(src, elsewhere));
+    }
+
+    #[test]
+    fn default_dest_is_a_source_subfolder_that_is_not_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path();
+        let dest = default_dest(src);
+        assert_eq!(dest, src.join("sorted"));
+        // The whole point of defaulting to a subfolder: it must survive the
+        // §10 source-root refusal the dialog applies to every destination.
+        assert!(!dest_is_source_root(src, &dest));
+    }
+
+    #[test]
+    fn dest_status_classifies_every_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path();
+
+        assert_eq!(dest_status(src, Path::new("")), DestStatus::Empty);
+        assert_eq!(dest_status(src, src), DestStatus::SourceRoot);
+
+        let fresh = src.join("sorted");
+        assert_eq!(dest_status(src, &fresh), DestStatus::Fresh);
+
+        std::fs::create_dir(&fresh).unwrap();
+        assert_eq!(dest_status(src, &fresh), DestStatus::Existing);
+
+        // A journal in the dest turns Confirm into Resume — it must outrank
+        // the plain "existing folder" reading.
+        let journal = fresh.join(JOURNAL_FILE);
+        std::fs::write(&journal, b"{}").unwrap();
+        assert_eq!(dest_status(src, &fresh), DestStatus::ResumeJournal(journal));
+
+        let file = src.join("not-a-folder.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(dest_status(src, &file), DestStatus::NotADirectory);
     }
 
     #[test]

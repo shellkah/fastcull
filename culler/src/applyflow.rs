@@ -12,7 +12,10 @@
 //! `find_crashed_apply` / `journal_report` already live in `startup` (Task 11).
 
 use crate::AppWindow;
-use crate::startup::{dest_is_source_root, find_crashed_apply, journal_counts, journal_report};
+use crate::startup::{
+    DestStatus, default_dest, dest_is_source_root, dest_status, find_crashed_apply, journal_counts,
+    journal_report,
+};
 use culler_core::apply::{ApplyError, ApplyReport, apply, resume};
 use culler_core::fsops::{FsOps, RealFs};
 use culler_core::model::{JOURNAL_FILE, SESSION_FILE, Session};
@@ -446,6 +449,47 @@ fn to_ui_preview(p: &ApplyPreview) -> crate::ApplyPreviewUi {
     }
 }
 
+/// Validate `dest` and push the resulting error/hint + resume flag onto the
+/// dialog, returning the classification for the caller. THE one validation
+/// path: typed edit, `Choose…` pick and dialog-open all call this, so the §10
+/// source-root refusal and the crashed-journal probe can never drift between
+/// them. Always clears `preview-ready` — a dest that just changed has no valid
+/// preview until one is recomputed.
+fn refresh_dest_state(app: &AppWindow, source: &Path, dest: &Path) -> DestStatus {
+    app.set_preview_ready(false);
+    let status = dest_status(source, dest);
+    let (error, hint) = match &status {
+        DestStatus::Empty => (String::new(), String::new()),
+        DestStatus::SourceRoot => (
+            "Destination cannot be the source folder itself (a subfolder is fine).".to_string(),
+            String::new(),
+        ),
+        DestStatus::NotADirectory => (
+            "That path already exists and is not a folder.".to_string(),
+            String::new(),
+        ),
+        DestStatus::ResumeJournal(journal) => {
+            let report = journal_report(journal).unwrap_or_default();
+            (
+                format!("{report}\nConfirm to RESUME this interrupted apply."),
+                String::new(),
+            )
+        }
+        DestStatus::Existing => (
+            String::new(),
+            "existing folder — contents merged, collisions auto-suffixed".to_string(),
+        ),
+        DestStatus::Fresh => (
+            String::new(),
+            "will be created · a subfolder of the source is fine".to_string(),
+        ),
+    };
+    app.set_dest_error(error.into());
+    app.set_dest_hint(hint.into());
+    app.set_resume_mode(matches!(status, DestStatus::ResumeJournal(_)));
+    status
+}
+
 /// Wire the Apply dialog callbacks: dest validation + crash-journal probe,
 /// preview, confirm (worker-thread apply-or-resume with breadcrumb + journal
 /// polling), completion sink, cancel.
@@ -463,37 +507,33 @@ pub fn wire_apply_dialog(
         app.set_bucket_names(Rc::new(slint::VecModel::from(names)).into());
     }
 
-    // Destination typed: guard dest==source root, probe for a crashed journal.
+    // Destination typed: validate through the one shared path below.
     {
         let session = session.clone();
         let app_w = app.as_weak();
         app.on_dest_changed(move |dest_str| {
             let Some(app) = app_w.upgrade() else { return };
-            let dest = PathBuf::from(dest_str.to_string());
             let source = session.borrow().source_dir.clone();
-            app.set_preview_ready(false);
-            if dest.as_os_str().is_empty() {
-                app.set_dest_error("".into());
-                app.set_resume_mode(false);
-                return;
+            refresh_dest_state(&app, &source, &PathBuf::from(dest_str.to_string()));
+        });
+    }
+
+    // `A` pressed: prefill the default destination (only when the field is
+    // empty, so a hand-edited path survives a cancel/reopen), validate it, and
+    // open the dialog.
+    {
+        let session = session.clone();
+        let app_w = app.as_weak();
+        app.on_open_apply_dialog(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            let source = session.borrow().source_dir.clone();
+            if app.get_dest_path().is_empty() {
+                let d = default_dest(&source).to_string_lossy().into_owned();
+                app.set_dest_path(d.into());
             }
-            if dest_is_source_root(&source, &dest) {
-                app.set_dest_error(
-                    "Destination cannot be the source folder itself (a subfolder is fine).".into(),
-                );
-                app.set_resume_mode(false);
-                return;
-            }
-            if let Some(j) = find_crashed_apply(&dest) {
-                let report = journal_report(&j).unwrap_or_default();
-                app.set_dest_error(
-                    format!("{report}\nConfirm to RESUME this interrupted apply.").into(),
-                );
-                app.set_resume_mode(true);
-            } else {
-                app.set_dest_error("".into());
-                app.set_resume_mode(false);
-            }
+            let dest = PathBuf::from(app.get_dest_path().to_string());
+            refresh_dest_state(&app, &source, &dest);
+            app.set_apply_open(true);
         });
     }
 
