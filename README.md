@@ -66,6 +66,19 @@ missing):
 sudo apt install libturbojpeg0 libfontconfig1
 ```
 
+#### Add to the application launcher (optional)
+
+The tarball bundles an installer that copies the binary onto your `PATH`,
+installs the icon, and registers a launcher entry — no root required:
+
+```sh
+cd fastcull-vX.Y.Z-x86_64-linux
+./install.sh                       # per-user → ~/.local
+```
+
+Prefer a system-wide install? `sudo PREFIX=/usr/local ./install.sh`. Undo either
+with `./uninstall.sh` (pass the same `PREFIX` you installed with).
+
 ### macOS
 
 Download `fastcull-vX.Y.Z-macos.dmg` from the
@@ -94,6 +107,12 @@ Requires **Rust 1.85+** (2024 edition).
 sudo apt install -y pkg-config libturbojpeg0-dev libfontconfig1-dev \
   clang libclang-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev
 cargo build --release          # binary at target/release/fastcull
+```
+
+Register it in your desktop launcher (binary + icon + menu entry):
+
+```sh
+culler/linux/install.sh        # per-user → ~/.local; sudo PREFIX=/usr/local for system-wide
 ```
 
 **macOS** — Xcode Command Line Tools + Homebrew's libjpeg-turbo (no fontconfig;

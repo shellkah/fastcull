@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=FastCull
+GenericName=Photo Culler
+Comment=Keyboard-driven photo culling
+Exec=@EXEC@ %f
+Icon=fastcull
+Terminal=false
+Categories=Graphics;Photography;
+Keywords=photo;culling;raw;jpeg;cull;
+StartupNotify=true
+StartupWMClass=fastcull
