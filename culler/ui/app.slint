@@ -124,7 +124,6 @@ export component AppWindow inherits Window {
     // `Choose…` in the 2b dialog — opens the same native folder picker the 2a
     // startup screen uses (`applyflow`), then revalidates the picked path.
     callback apply-choose-dest();
-    callback apply-refresh();
     callback apply-confirmed();
     callback apply-cancelled();
     // Invoked from the worker's completion hop (`upgrade_in_event_loop`); its
@@ -268,7 +267,6 @@ export component AppWindow inherits Window {
             apply-progress: root.apply-progress;
             dest-changed(d) => { root.dest-changed(d); }
             choose-dest() => { root.apply-choose-dest(); }
-            refresh() => { root.apply-refresh(); }
             confirmed() => { root.apply-confirmed(); }
             cancelled() => { root.apply-cancelled(); }
         }

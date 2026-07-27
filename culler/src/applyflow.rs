@@ -464,6 +464,26 @@ fn to_ui_preview(p: &ApplyPreview) -> crate::ApplyPreviewUi {
     }
 }
 
+/// True when a preview is worth computing for this destination state. A
+/// refused destination (source root, or a path that is not a folder) must not
+/// show bucket counts it can never deliver; a resume-mode destination still
+/// previews, because confirming there heals the journal and then applies.
+fn preview_allowed(status: &DestStatus) -> bool {
+    !matches!(
+        status,
+        DestStatus::Empty | DestStatus::SourceRoot | DestStatus::NotADirectory
+    )
+}
+
+/// Compute the plan preview for the dialog's current destination and push it
+/// onto the UI. Callers gate on `preview_allowed` first.
+fn refresh_preview(app: &AppWindow, session: &Session, buckets: &[String; 5]) {
+    let dest = PathBuf::from(app.get_dest_path().to_string());
+    let (_planned, preview) = compute_preview(session, &dest, buckets);
+    app.set_preview(to_ui_preview(&preview));
+    app.set_preview_ready(true);
+}
+
 /// Validate `dest` and push the resulting error/hint + resume flag onto the
 /// dialog, returning the classification for the caller. THE one validation
 /// path: typed edit, `Choose…` pick and dialog-open all call this, so the §10
@@ -522,14 +542,37 @@ pub fn wire_apply_dialog(
         app.set_bucket_names(Rc::new(slint::VecModel::from(names)).into());
     }
 
+    // 350 ms debounce for typed edits: `compute_preview` stats every file of
+    // every shot, so it must not run per keystroke. `Timer::start` on a
+    // running timer restarts it. Held in an `Rc` so every closure that
+    // (re)starts it shares the one timer.
+    let preview_debounce = Rc::new(slint::Timer::default());
+
     // Destination typed: validate through the one shared path below.
     {
         let session = session.clone();
+        let buckets = buckets.clone();
+        let preview_debounce = preview_debounce.clone();
         let app_w = app.as_weak();
         app.on_dest_changed(move |dest_str| {
             let Some(app) = app_w.upgrade() else { return };
             let source = session.borrow().source_dir.clone();
-            refresh_dest_state(&app, &source, &PathBuf::from(dest_str.to_string()));
+            let status = refresh_dest_state(&app, &source, &PathBuf::from(dest_str.to_string()));
+            if !preview_allowed(&status) {
+                return; // nothing to debounce; the field is already red
+            }
+            let app_w = app_w.clone();
+            let session = session.clone();
+            let buckets = buckets.clone();
+            preview_debounce.start(
+                slint::TimerMode::SingleShot,
+                std::time::Duration::from_millis(350),
+                move || {
+                    let Some(app) = app_w.upgrade() else { return };
+                    let s = session.borrow();
+                    refresh_preview(&app, &s, &buckets);
+                },
+            );
         });
     }
 
@@ -538,6 +581,7 @@ pub fn wire_apply_dialog(
     // open the dialog.
     {
         let session = session.clone();
+        let buckets = buckets.clone();
         let app_w = app.as_weak();
         app.on_open_apply_dialog(move || {
             let Some(app) = app_w.upgrade() else { return };
@@ -547,7 +591,10 @@ pub fn wire_apply_dialog(
                 app.set_dest_path(d.into());
             }
             let dest = PathBuf::from(app.get_dest_path().to_string());
-            refresh_dest_state(&app, &source, &dest);
+            let status = refresh_dest_state(&app, &source, &dest);
+            if preview_allowed(&status) {
+                refresh_preview(&app, &session.borrow(), &buckets);
+            }
             app.set_apply_open(true);
         });
     }
@@ -557,6 +604,7 @@ pub fn wire_apply_dialog(
     // thread, exactly like the startup one.
     {
         let session = session.clone();
+        let buckets = buckets.clone();
         let app_w = app.as_weak();
         app.on_apply_choose_dest(move || {
             let Some(app) = app_w.upgrade() else { return };
@@ -576,27 +624,11 @@ pub fn wire_apply_dialog(
             // Cancelled -> leave the field exactly as it was.
             if let Some(path) = picked {
                 app.set_dest_path(path.to_string_lossy().into_owned().into());
-                refresh_dest_state(&app, &source, &path);
+                let status = refresh_dest_state(&app, &source, &path);
+                if preview_allowed(&status) {
+                    refresh_preview(&app, &session.borrow(), &buckets);
+                }
             }
-        });
-    }
-
-    // Compute preview.
-    {
-        let session = session.clone();
-        let buckets = buckets.clone();
-        let app_w = app.as_weak();
-        app.on_apply_refresh(move || {
-            let Some(app) = app_w.upgrade() else { return };
-            let dest = PathBuf::from(app.get_dest_path().to_string());
-            let source = session.borrow().source_dir.clone();
-            if dest.as_os_str().is_empty() || dest_is_source_root(&source, &dest) {
-                app.set_preview_ready(false);
-                return;
-            }
-            let (_planned, preview) = compute_preview(&session.borrow(), &dest, &buckets);
-            app.set_preview(to_ui_preview(&preview));
-            app.set_preview_ready(true);
         });
     }
 
@@ -1711,6 +1743,23 @@ mod applyflow_tests {
             warning.contains("audit") || warning.contains("safe"),
             "warning must explain the photos are safe / name the audit copy: {warning}"
         );
+    }
+
+    #[test]
+    fn preview_is_computed_only_for_destinations_that_could_receive_a_move() {
+        // `DestStatus` is already in scope through the module's `use super::*`.
+        // Refused destinations must not show bucket counts they can never
+        // deliver — the confirm button is gated on `preview-ready`.
+        assert!(!preview_allowed(&DestStatus::Empty));
+        assert!(!preview_allowed(&DestStatus::SourceRoot));
+        assert!(!preview_allowed(&DestStatus::NotADirectory));
+        // Fresh and existing both apply normally.
+        assert!(preview_allowed(&DestStatus::Fresh));
+        assert!(preview_allowed(&DestStatus::Existing));
+        // Resume mode still previews: confirm heals the journal, then applies.
+        assert!(preview_allowed(&DestStatus::ResumeJournal(
+            std::path::PathBuf::from("/tmp/.fastcull-apply.json")
+        )));
     }
 }
 

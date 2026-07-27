@@ -31,7 +31,6 @@ export component ApplyDialog inherits Rectangle {
 
     callback dest-changed(string);
     callback choose-dest();
-    callback refresh();
     callback confirmed();
     callback cancelled();
 
@@ -63,7 +62,7 @@ export component ApplyDialog inherits Rectangle {
         // and pushes the footer off-screen. Three content shapes (2c running;
         // 2b idle/no-preview; 2b with the bucket table) get their own fixed
         // height, sized to fit each — mirrors HudBottomLeft's tags-ternary height.
-        height: root.apply-running ? 170px : (root.preview-ready ? 480px : 260px);
+        height: root.apply-running ? 170px : (root.preview-ready ? 440px : 220px);
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         background: Theme.panel-dialog;
@@ -155,23 +154,6 @@ export component ApplyDialog inherits Rectangle {
                 font-size: 11px;
                 color: Theme.accent-confirm;
                 wrap: word-wrap;
-            }
-
-            preview-btn := Rectangle {
-                height: 30px;
-                background: transparent;
-                border-radius: Theme.r-md;
-                border-width: 1px;
-                border-color: Theme.border-btn;
-                Text {
-                    text: "Compute preview";
-                    font-family: Theme.font-sans;
-                    font-size: 12px;
-                    color: Theme.text-muted;
-                    x: (parent.width - self.width) / 2;
-                    vertical-alignment: center;
-                }
-                TouchArea { clicked => { root.refresh(); } }
             }
 
             if root.preview-ready: VerticalLayout {
