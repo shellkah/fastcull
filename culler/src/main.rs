@@ -128,7 +128,13 @@ impl ShellState {
         path: std::path::PathBuf,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let ui = build_culling_ui(path, self.buckets.clone(), self.auto_advance)?;
-        ui.app.show()?;
+        // Distinguish a window failure from a folder failure: the caller
+        // prefixes "could not open folder", which would otherwise misreport a
+        // compositor/platform error as a bad folder (the pre-shell picker arm
+        // had a separate "could not open the culling window" message here).
+        ui.app
+            .show()
+            .map_err(|e| format!("the culling window would not open: {e}"))?;
         let _ = self.startup.hide();
         self.startup.set_error("".into());
         let previous = self.current.borrow_mut().replace(ui);
