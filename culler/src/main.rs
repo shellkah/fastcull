@@ -157,6 +157,11 @@ impl ShellState {
             .show()
             .map_err(|e| format!("the culling window would not open: {e}"))?;
         let _ = self.startup.hide();
+        // Cleared only on success, on purpose (not moved earlier): a failed
+        // open leaves the previous notice/error standing, so re-opening the
+        // shoot that was just applied keeps the green "Applied ... -> .../sorted"
+        // pill up to explain why that folder now looks empty, rather than
+        // wiping it out from under the "no photos found in ..." error.
         self.startup.set_error("".into());
         self.startup.set_notice("".into());
         let previous = self.current.borrow_mut().replace(ui);
@@ -179,9 +184,13 @@ impl ShellState {
         self.startup.set_notice(notice.into());
         self.startup.set_notice_warn(warn);
         self.startup.set_error("".into());
-        if self.startup.show().is_err() {
+        if let Err(e) = self.startup.show() {
             // The landing will not come up: keep the culling window rather
             // than leaving zero visible windows, which would quit the loop.
+            eprintln!(
+                "warning: could not show the landing screen after apply: {e}; the apply itself \
+                 succeeded, leaving the culling window open instead"
+            );
             *self.current.borrow_mut() = Some(ui);
             return;
         }

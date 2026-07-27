@@ -208,8 +208,9 @@ fn existing_ancestor(p: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Gather + plan + preview in one step (used by the dialog's "Compute
-/// preview"). C3 fix: pre-verifies shot existence first (plan.rs's doc
+/// Gather + plan + preview in one step (used by the dialog's automatic
+/// preview: on open, after a `Choose…` pick, and after the typing debounce).
+/// C3 fix: pre-verifies shot existence first (plan.rs's doc
 /// contract / spec §10) — a shot whose files vanished from disk since scan
 /// is dropped before `gather`/`plan` ever see it, and its stem is counted in
 /// the preview's `stale`.
@@ -610,11 +611,27 @@ pub fn wire_apply_dialog(
                 app.set_dest_path(d.into());
             }
             let dest = PathBuf::from(app.get_dest_path().to_string());
+            // Cheap (a few `exists()`/`is_dir()` calls) — computed synchronously
+            // so the hint/refusal still land instantly, with the dialog's first paint.
             let status = refresh_dest_state(&app, &source, &dest);
-            if preview_allowed(&status) {
-                refresh_preview(&app, &session.borrow(), &buckets);
-            }
             app.set_apply_open(true);
+            if preview_allowed(&status) {
+                // Defer the preview one event-loop turn: `refresh_preview` ->
+                // `compute_preview` runs `metadata()` for every file of every
+                // shot (4,000+ calls on a 2,000-shot shoot) plus a free-space
+                // probe. Doing that synchronously, before `set_apply_open`,
+                // froze the app between the `A` keypress and the dialog's
+                // first paint — the metadata walk must not block it. Its own
+                // clones: this closure must not hold the `session` borrow
+                // above across the scheduling call.
+                let app_w = app_w.clone();
+                let session = session.clone();
+                let buckets = buckets.clone();
+                slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                    let Some(app) = app_w.upgrade() else { return };
+                    refresh_preview(&app, &session.borrow(), &buckets);
+                });
+            }
         });
     }
 

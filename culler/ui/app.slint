@@ -102,7 +102,9 @@ export component AppWindow inherits Window {
     in property <string> dest-error;
     // Green helper line under the dest field — what will happen to the typed
     // path (created / merged into). Set from `applyflow::refresh_dest_state`
-    // alongside `dest-error`; exactly one of the two is ever non-empty.
+    // alongside `dest-error`; an error always wins (applydialog.slint hides
+    // the hint whenever `dest-error` is non-empty), and both can be empty
+    // (nothing typed yet).
     in property <string> dest-hint;
     in property <bool> preview-ready;
     in property <ApplyPreviewUi> preview;

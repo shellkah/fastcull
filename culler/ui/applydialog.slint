@@ -148,7 +148,7 @@ export component ApplyDialog inherits Rectangle {
                 color: Theme.danger;
                 wrap: word-wrap;
             }
-            if root.dest-hint != "": Text {
+            if root.dest-error == "" && root.dest-hint != "": Text {
                 text: root.dest-hint;
                 font-family: Theme.font-mono;
                 font-size: 11px;
