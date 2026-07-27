@@ -193,6 +193,21 @@ fn probe_cross_fs(fs: &RealFs, source: &Path, dest: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Nearest existing DIRECTORY at or above `p` — where the `Choose…` picker
+/// opens for a destination that may not exist yet. Deliberately not merged
+/// with `probe_cross_fs`'s similar walk above: that one wants any existing
+/// ancestor (including a file) to hand `free_space`, this one must hand the
+/// picker a directory.
+fn existing_ancestor(p: &Path) -> Option<PathBuf> {
+    let mut probe = p;
+    loop {
+        if probe.is_dir() {
+            return Some(probe.to_path_buf());
+        }
+        probe = probe.parent()?;
+    }
+}
+
 /// Gather + plan + preview in one step (used by the dialog's "Compute
 /// preview"). C3 fix: pre-verifies shot existence first (plan.rs's doc
 /// contract / spec §10) — a shot whose files vanished from disk since scan
@@ -537,6 +552,35 @@ pub fn wire_apply_dialog(
         });
     }
 
+    // `Choose…`: the same native folder picker the 2a startup screen uses
+    // (rfd — xdg-desktop-portal on Linux, AppKit on macOS). Blocking on the UI
+    // thread, exactly like the startup one.
+    {
+        let session = session.clone();
+        let app_w = app.as_weak();
+        app.on_apply_choose_dest(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            let source = session.borrow().source_dir.clone();
+            let current = PathBuf::from(app.get_dest_path().to_string());
+            // Open where the user already is: the typed dest, or the nearest
+            // existing folder above it (the prefilled default does not exist
+            // yet), falling back to the source folder.
+            let start = existing_ancestor(&current).unwrap_or_else(|| source.clone());
+            // set_parent: without a parent window id the portal has nothing to
+            // be transient-for, and the WM is free to leave the picker stacked
+            // behind us (ff9a0ea).
+            let picked = rfd::FileDialog::new()
+                .set_parent(&app.window().window_handle())
+                .set_directory(&start)
+                .pick_folder();
+            // Cancelled -> leave the field exactly as it was.
+            if let Some(path) = picked {
+                app.set_dest_path(path.to_string_lossy().into_owned().into());
+                refresh_dest_state(&app, &source, &path);
+            }
+        });
+    }
+
     // Compute preview.
     {
         let session = session.clone();
@@ -873,6 +917,26 @@ mod applyflow_tests {
             capture: CaptureTime::default(),
             exif: None,
         }
+    }
+
+    #[test]
+    fn existing_ancestor_walks_up_to_the_first_real_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // An existing folder is its own answer.
+        assert_eq!(existing_ancestor(dir), Some(dir.to_path_buf()));
+        // The prefilled default does not exist yet — the picker must still
+        // open somewhere sensible, i.e. the source folder above it.
+        assert_eq!(
+            existing_ancestor(&dir.join("sorted")),
+            Some(dir.to_path_buf())
+        );
+        assert_eq!(
+            existing_ancestor(&dir.join("sorted/02_keep/deeper")),
+            Some(dir.to_path_buf())
+        );
+        // An empty path has no ancestor at all; the caller falls back.
+        assert_eq!(existing_ancestor(std::path::Path::new("")), None);
     }
 
     #[test]

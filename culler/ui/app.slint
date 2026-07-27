@@ -121,6 +121,9 @@ export component AppWindow inherits Window {
     // destination, validates it and opens the dialog — so the prefill and the
     // dialog's other entry points share one code path in `applyflow`.
     callback open-apply-dialog();
+    // `Choose…` in the 2b dialog — opens the same native folder picker the 2a
+    // startup screen uses (`applyflow`), then revalidates the picked path.
+    callback apply-choose-dest();
     callback apply-refresh();
     callback apply-confirmed();
     callback apply-cancelled();
@@ -264,6 +267,7 @@ export component AppWindow inherits Window {
             apply-running: root.apply-running;
             apply-progress: root.apply-progress;
             dest-changed(d) => { root.dest-changed(d); }
+            choose-dest() => { root.apply-choose-dest(); }
             refresh() => { root.apply-refresh(); }
             confirmed() => { root.apply-confirmed(); }
             cancelled() => { root.apply-cancelled(); }

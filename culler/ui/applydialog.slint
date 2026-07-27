@@ -30,6 +30,7 @@ export component ApplyDialog inherits Rectangle {
     in property <[string]> bucket-names;
 
     callback dest-changed(string);
+    callback choose-dest();
     callback refresh();
     callback confirmed();
     callback cancelled();
@@ -103,17 +104,42 @@ export component ApplyDialog inherits Rectangle {
                 letter-spacing: 1.3px;
                 color: Theme.label;
             }
-            dest-row := Rectangle {
+            // Field + picker. The field keeps its explicit stretch and the
+            // button an explicit width, so the button never gets squeezed by a
+            // long path (a HorizontalLayout would otherwise share the width).
+            dest-row := HorizontalLayout {
                 height: 34px;
-                background: Theme.input-inset;
-                border-radius: Theme.r-md;
-                border-width: 1px;
-                border-color: Theme.border-input;
-                LineEdit {
-                    text <=> root.dest;
-                    placeholder-text: "/path/to/destination (a source subfolder is allowed)";
-                    font-family: Theme.font-mono;
-                    edited(t) => { root.dest-changed(t); }
+                spacing: 8px;
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: Theme.input-inset;
+                    border-radius: Theme.r-md;
+                    border-width: 1px;
+                    border-color: Theme.border-input;
+                    LineEdit {
+                        text <=> root.dest;
+                        placeholder-text: "/path/to/destination (a source subfolder is allowed)";
+                        font-family: Theme.font-mono;
+                        edited(t) => { root.dest-changed(t); }
+                    }
+                }
+                choose-btn := Rectangle {
+                    width: choose-text.preferred-width + 24px;
+                    background: transparent;
+                    border-radius: Theme.r-md;
+                    border-width: 1px;
+                    border-color: Theme.border-btn;
+                    choose-text := Text {
+                        text: "Choose…";
+                        font-family: Theme.font-sans;
+                        font-weight: 600;
+                        font-size: 13px;
+                        color: Theme.text-muted;
+                        x: (parent.width - self.width) / 2;
+                        height: parent.height;
+                        vertical-alignment: center;
+                    }
+                    TouchArea { clicked => { root.choose-dest(); } }
                 }
             }
             if root.dest-error != "": Text {
