@@ -485,6 +485,48 @@ pub fn interim(full_cached: bool, fit_cached: bool) -> Interim {
     }
 }
 
+/// What `request_current` does to the loupe while zoomed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ZoomedPaint {
+    /// Paint the cached full-res frame.
+    Full,
+    /// Paint the cached fit decode (soft until the full-res one lands).
+    Fit,
+    /// Blank the loupe: what is up is not this shot.
+    Clear,
+    /// Leave the screen alone: it already shows this shot.
+    Keep,
+}
+
+/// The zoomed paint decision. `same`: the request is for the shot + file
+/// already requested. `painted` / `showing_full`: the loupe holds an image of
+/// that shot / its full-res frame (as last recorded). What is on screen counts
+/// only when `same` — after a navigation it is the previous shot, however it
+/// got there, so it is replaced or blanked, never kept.
+pub fn zoomed_paint(i: Interim, same: bool, painted: bool, showing_full: bool) -> ZoomedPaint {
+    let painted = same && painted;
+    if painted && showing_full {
+        return ZoomedPaint::Keep; // the sharpest image is already up
+    }
+    match i {
+        Interim::Full => ZoomedPaint::Full,
+        Interim::Fit => ZoomedPaint::Fit,
+        Interim::Clear if painted => ZoomedPaint::Keep,
+        Interim::Clear => ZoomedPaint::Clear,
+    }
+}
+
+/// Shot indices whose full-res frames are worth holding (spec §3.6 memory
+/// bound): the current one, plus the preload while zoomed. The delivery hop
+/// drops any other full decode rather than let a late one evict these.
+pub fn full_keep(cur: usize, preload: Option<usize>, zoomed: bool) -> Vec<usize> {
+    let mut keep = vec![cur];
+    if zoomed {
+        keep.extend(preload);
+    }
+    keep
+}
+
 /// A decode result as seen by the delivery hop. `fresh` is the caller's
 /// `is_fresh_delivery` result.
 pub struct Delivery<'a> {
@@ -573,6 +615,67 @@ mod full_cache_tests {
     #[test]
     fn interim_clears_when_nothing_cached() {
         assert_eq!(interim(false, false), Interim::Clear);
+    }
+
+    #[test]
+    fn zoomed_paint_never_keeps_another_shots_image() {
+        // Navigation (`!same`): whatever is up — even a full frame — is the
+        // previous shot's, so it is replaced or blanked.
+        for (painted, full) in [(false, false), (true, false), (true, true)] {
+            assert_eq!(
+                zoomed_paint(Interim::Clear, false, painted, full),
+                ZoomedPaint::Clear
+            );
+            assert_eq!(
+                zoomed_paint(Interim::Fit, false, painted, full),
+                ZoomedPaint::Fit
+            );
+            assert_eq!(
+                zoomed_paint(Interim::Full, false, painted, full),
+                ZoomedPaint::Full
+            );
+        }
+    }
+
+    #[test]
+    fn zoomed_paint_blanks_a_stale_screen_on_the_same_request() {
+        // The review repro: unzoomed nav to B with no fit cached leaves A up
+        // (`same` but not `painted`); Z / + / wheel must blank, not zoom A.
+        assert_eq!(
+            zoomed_paint(Interim::Clear, true, false, false),
+            ZoomedPaint::Clear
+        );
+        // Stale `showing_full` without `painted` is not trusted either.
+        assert_eq!(
+            zoomed_paint(Interim::Clear, true, false, true),
+            ZoomedPaint::Clear
+        );
+    }
+
+    #[test]
+    fn zoomed_paint_keeps_this_shot_when_nothing_better_is_cached() {
+        // E.g. Z on a shot whose fit is up but already left the LRU.
+        assert_eq!(
+            zoomed_paint(Interim::Clear, true, true, false),
+            ZoomedPaint::Keep
+        );
+        // Its full frame is up: never re-marshal it or downgrade to the fit.
+        for i in [Interim::Full, Interim::Fit, Interim::Clear] {
+            assert_eq!(zoomed_paint(i, true, true, true), ZoomedPaint::Keep);
+        }
+        // A fit is up but a full frame is cached: upgrade.
+        assert_eq!(
+            zoomed_paint(Interim::Full, true, true, false),
+            ZoomedPaint::Full
+        );
+    }
+
+    #[test]
+    fn full_keep_is_current_plus_preload_only_while_zoomed() {
+        assert_eq!(full_keep(5, Some(6), true), vec![5, 6]);
+        assert_eq!(full_keep(5, None, true), vec![5]);
+        assert_eq!(full_keep(5, Some(6), false), vec![5]);
+        assert_eq!(full_keep(5, None, false), vec![5]);
     }
 
     fn d<'a>(index: usize, path: &'a str, full: bool, fresh: bool) -> Delivery<'a> {

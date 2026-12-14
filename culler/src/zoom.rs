@@ -316,10 +316,11 @@ pub fn label(scale: f32) -> String {
     format!("{}%", (scale * 100.0).round() as i32)
 }
 
-/// Logical px of wheel travel per zoom step. Slint's winit backend turns one
-/// mouse-wheel notch into 60 logical px (`LineDelta * 60`); touchpads send
-/// smaller pixel deltas. Tune in the smoke test.
-pub const WHEEL_PX_PER_STEP: f32 = 40.0;
+/// Logical px of wheel travel per zoom step: one mouse-wheel notch, which
+/// Slint's winit backend delivers as 60 logical px (`LineDelta * 60`), so each
+/// notch is exactly one step (spec §3.1, R7). Touchpads send smaller pixel
+/// deltas that accumulate to the same.
+pub const WHEEL_PX_PER_STEP: f32 = 60.0;
 /// Most zoom steps one wheel event may produce (fit to 400% is ~13).
 const MAX_WHEEL_STEPS: f32 = 32.0;
 
@@ -609,21 +610,31 @@ mod tests {
         assert_eq!(z.remembered.unwrap().cx, 0.4);
     }
 
+    /// One mouse-wheel notch as Slint delivers it (`LineDelta * 60`).
+    const NOTCH: f32 = 60.0;
+
+    #[test]
+    fn one_notch_is_one_step() {
+        // Away from the user zooms in, towards zooms out; nothing left over.
+        assert_eq!(wheel_steps(0.0, NOTCH), (1, 0.0));
+        assert_eq!(wheel_steps(0.0, -NOTCH), (-1, 0.0));
+        assert_eq!(WHEEL_PX_PER_STEP, NOTCH);
+    }
+
     #[test]
     fn wheel_accumulates_to_whole_steps() {
         // Half a step: nothing yet, travel kept.
-        assert_eq!(wheel_steps(0.0, 20.0), (0, 20.0));
-        // One notch (60) on top of 20: two steps, nothing left over.
-        assert_eq!(wheel_steps(20.0, 60.0), (2, 0.0));
-        // Away from the user zooms in, towards zooms out.
-        assert_eq!(wheel_steps(0.0, 60.0), (1, 20.0));
-        assert_eq!(wheel_steps(0.0, -60.0), (-1, -20.0));
+        assert_eq!(wheel_steps(0.0, 30.0), (0, 30.0));
+        // The other half completes it.
+        assert_eq!(wheel_steps(30.0, 30.0), (1, 0.0));
+        // A big touchpad delta: whole steps, remainder banked.
+        assert_eq!(wheel_steps(0.0, 150.0), (2, 30.0));
     }
 
     #[test]
     fn wheel_reversal_drops_old_travel() {
-        // 30 px banked towards zoom-in, then a 40 px pull: one step out at once.
-        assert_eq!(wheel_steps(30.0, -40.0), (-1, 0.0));
+        // 30 px banked towards zoom-in, then a notch back: one step out at once.
+        assert_eq!(wheel_steps(30.0, -NOTCH), (-1, 0.0));
         assert_eq!(wheel_steps(-30.0, 10.0), (0, 10.0));
     }
 

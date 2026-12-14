@@ -26,8 +26,8 @@ use input::{
     parse_tags, passes, step_filtered, to_key,
 };
 use pipeline::{
-    Delivery, FullCache, Interim, Pipeline, Shown, interim, prefetch_set, should_paint,
-    to_slint_image,
+    Delivery, FullCache, Pipeline, Shown, ZoomedPaint, full_keep, interim, prefetch_set,
+    should_paint, to_slint_image, zoomed_paint,
 };
 use startup::{Cli, reattach, resolve_buckets, validate_buckets};
 use std::cell::{Cell, RefCell};
@@ -48,15 +48,20 @@ type DimsMap = HashMap<PathBuf, (u32, u32)>;
 /// What the loupe is meant to show, as the delivery hop's paint rule
 /// (`pipeline::should_paint`) needs it. `index`/`path` are the shot and file
 /// `request_current` last asked for, `zoomed` mirrors `ZoomState::active` (every
-/// flip of it goes through `request_current`), and `showing_full` says whether
-/// the image on screen is that file's full-resolution decode. Event-loop state,
-/// but behind an `Arc<Mutex>` because the `Pipeline::spawn` closure that reads
-/// it must be `Send`.
+/// flip of it goes through `request_current`). `painted` says the image on
+/// screen is one of THAT shot (an unzoomed navigation with no cached fit
+/// leaves the previous shot up until the decode lands), and `showing_full`
+/// that it is that file's full-resolution decode. `full_keep` is the shots
+/// whose full-res frames may enter `FullCache` (`pipeline::full_keep`).
+/// Event-loop state, but behind an `Arc<Mutex>` because the `Pipeline::spawn`
+/// closure that reads it must be `Send`.
 struct LoupeShown {
     index: usize,
     path: PathBuf,
     zoomed: bool,
+    painted: bool,
     showing_full: bool,
+    full_keep: Vec<usize>,
 }
 
 impl LoupeShown {
@@ -336,7 +341,9 @@ fn build_culling_ui(
         index: usize::MAX,
         path: PathBuf::new(),
         zoomed: false,
+        painted: false,
         showing_full: false,
+        full_keep: Vec::new(),
     }));
     // Direction of the last navigation: the full-res preload follows it.
     let last_forward = Rc::new(Cell::new(true));
@@ -391,9 +398,12 @@ fn build_culling_ui(
                 // results; a Full one paints only while zoomed AND for the
                 // exact shot + file on screen, whatever its generation, so a
                 // preload that lands after the user flipped onto it is used
-                // rather than decoded twice. Caching stays unconditional
+                // rather than decoded twice. Fit caching stays unconditional
                 // below: a decoded image is valid for its index regardless
-                // of staleness.
+                // of staleness. Full caching is not (R8): only the shots in
+                // the keep-set may enter the cap-2 `FullCache`, so a late,
+                // no-longer-wanted full decode can't evict the current or
+                // preload frame (spec §3.6 memory bound).
                 let is_fresh = pipeline::is_fresh_delivery(
                     &res.req,
                     cur_w.load(Ordering::SeqCst),
@@ -404,7 +414,7 @@ fn build_culling_ui(
                     dims_w.lock().unwrap().insert(res.path.clone(), d);
                 }
                 let is_full = matches!(res.target, TargetSize::Full);
-                let (paint, for_shown, zoomed) = {
+                let (paint, for_shown, zoomed, keep_full) = {
                     let sh = shown_w.lock().unwrap();
                     let d = Delivery {
                         index: res.req.index,
@@ -416,16 +426,23 @@ fn build_culling_ui(
                         should_paint(&d, &sh.as_shown()),
                         res.req.index == sh.index && res.path == sh.path,
                         sh.zoomed,
+                        sh.full_keep.contains(&res.req.index),
                     )
                 };
                 if is_full {
-                    full_w
-                        .lock()
-                        .unwrap()
-                        .put(res.req.index, res.path.clone(), res.image.clone());
+                    if keep_full {
+                        full_w.lock().unwrap().put(
+                            res.req.index,
+                            res.path.clone(),
+                            res.image.clone(),
+                        );
+                    }
                     if paint {
                         let image = ui::set_loupe(&app, &res.image);
-                        shown_w.lock().unwrap().showing_full = true;
+                        let mut sh = shown_w.lock().unwrap();
+                        sh.painted = true;
+                        sh.showing_full = true;
+                        drop(sh);
                         // Mini-map: whatever is painted until a fit decode lands.
                         if app.get_minimap_image().size().width == 0 {
                             app.set_minimap_image(image);
@@ -438,7 +455,10 @@ fn build_culling_ui(
                         .put(res.req.index, res.image.clone());
                     if paint {
                         let image = ui::set_loupe(&app, &res.image);
-                        shown_w.lock().unwrap().showing_full = false;
+                        let mut sh = shown_w.lock().unwrap();
+                        sh.painted = true;
+                        sh.showing_full = false;
+                        drop(sh);
                         app.set_minimap_image(image); // same texture, no copy
                     } else if zoomed && for_shown && res.source_dims.is_some() {
                         // A full-res frame is already up: the fit decode
@@ -512,18 +532,42 @@ fn build_culling_ui(
                 let z = *zoom.borrow();
                 let path = ui::decode_path(&s.shots[cur], show_raw.get()).to_path_buf();
                 // Point the delivery hop's paint rule at this shot + file.
-                // `same`: a re-request of what is already up (a zoom flip, a
-                // click on the current tile) — the screen is already right.
-                let (same, showing_full) = {
+                // `same`: the shot + file already requested (a zoom flip, a
+                // click on the current tile). That does NOT mean it is on
+                // screen — an unzoomed navigation with no cached fit leaves
+                // the previous shot up until its decode lands — which is what
+                // `painted` tracks.
+                let (same, painted, showing_full) = {
                     let mut sh = shown.lock().unwrap();
                     let same = sh.index == cur && sh.path == path;
+                    let before = (same, sh.painted, sh.showing_full);
                     if !same {
-                        sh.showing_full = false; // whatever is up is another shot's
+                        // Whatever is up is another shot's.
+                        sh.painted = false;
+                        sh.showing_full = false;
                     }
                     sh.index = cur;
                     sh.path = path.clone();
                     sh.zoomed = z.active;
-                    (same, sh.showing_full)
+                    before
+                };
+                // Full-res frames worth holding (spec §3.6 memory bound): the
+                // current one, plus while zoomed the next shot in the
+                // direction of travel, preloaded below. Not zoomed: only the
+                // current one's, so `Z` right back is instant. The delivery
+                // hop caches no other full decode (R8).
+                let preload = if z.active {
+                    step_filtered(&s, *filter.borrow(), last_forward.get())
+                } else {
+                    None
+                };
+                let keep = full_keep(cur, preload, z.active);
+                full.lock().unwrap().retain_only(&keep);
+                shown.lock().unwrap().full_keep = keep;
+                let mark = |painted: bool, full: bool| {
+                    let mut sh = shown.lock().unwrap();
+                    sh.painted = painted;
+                    sh.showing_full = full;
                 };
                 if z.active {
                     let full_img = full.lock().unwrap().get(cur, &path);
@@ -531,32 +575,43 @@ fn build_culling_ui(
                     // Show something of THIS shot at once, never the previous
                     // one (spec §3.6): its cached full-res frame, else its fit
                     // decode scaled to the zoom (soft until the full lands),
-                    // else nothing.
+                    // else nothing — unless this shot is already up.
                     if let Some(app) = app_w.upgrade() {
                         let mut fit_up = None;
-                        match interim(full_img.is_some(), fit_img.is_some()) {
-                            // Already up: skip a ~180 MB re-marshal.
-                            _ if same && showing_full => {}
-                            Interim::Full => {
+                        let i = interim(full_img.is_some(), fit_img.is_some());
+                        match zoomed_paint(i, same, painted, showing_full) {
+                            ZoomedPaint::Full => {
                                 if let Some(img) = &full_img {
                                     ui::set_loupe(&app, img);
-                                    shown.lock().unwrap().showing_full = true;
+                                    mark(true, true);
                                 }
                             }
-                            Interim::Fit => {
+                            ZoomedPaint::Fit => {
                                 if let Some(img) = &fit_img {
                                     fit_up = Some(ui::set_loupe(&app, img));
+                                    mark(true, false);
                                 }
                             }
-                            Interim::Clear if !same => {
+                            ZoomedPaint::Clear => {
                                 app.set_current_image(slint::Image::default());
+                                mark(false, false);
                             }
-                            Interim::Clear => {}
+                            // Already up (e.g. its full frame: skip a ~180 MB
+                            // re-marshal).
+                            ZoomedPaint::Keep => {}
                         }
-                        // Mini-map: the fit decode, else whatever is painted.
+                        // Mini-map: this shot's fit decode, else what is
+                        // painted — only if it is this shot's — else nothing.
+                        let on_screen = shown.lock().unwrap().painted;
                         let thumb = fit_up
                             .or_else(|| fit_img.as_deref().map(to_slint_image))
-                            .unwrap_or_else(|| app.get_current_image());
+                            .unwrap_or_else(|| {
+                                if on_screen {
+                                    app.get_current_image()
+                                } else {
+                                    slint::Image::default()
+                                }
+                            });
                         app.set_minimap_image(thumb);
                     }
                     // Fit first when missing: quick to decode, it becomes the
@@ -567,33 +622,25 @@ fn build_culling_ui(
                     if full_img.is_none() {
                         pipeline.enqueue(cur, path.clone(), z.target(fw, fh), false);
                     }
-                    // Preload the next shot's full-res frame in the direction
-                    // of travel (spec §3.6), then hold only current + that one.
-                    // No pending-set (R5): a request dropped as stale never
-                    // delivers, so tracking in-flight decodes would leak.
-                    let preload = step_filtered(&s, *filter.borrow(), last_forward.get());
+                    // Preload the next shot's full-res frame. No pending-set
+                    // (R5): a request dropped as stale never delivers, so
+                    // tracking in-flight decodes would leak.
                     if let Some(p) = preload {
                         let p_path = ui::decode_path(&s.shots[p], show_raw.get());
                         if full.lock().unwrap().get(p, p_path).is_none() {
                             pipeline.enqueue(p, p_path.to_path_buf(), TargetSize::Full, false);
                         }
                     }
-                    let mut keep = vec![cur];
-                    keep.extend(preload);
-                    full.lock().unwrap().retain_only(&keep);
                 } else {
                     // Show the cached fit decode immediately.
                     if let Some(app) = app_w.upgrade()
                         && let Some(img) = cache.lock().unwrap().get(cur)
                     {
                         ui::set_loupe(&app, &img);
-                        shown.lock().unwrap().showing_full = false;
+                        mark(true, false);
                     }
                     // Request the exact target for current.
                     pipeline.enqueue(cur, path, z.target(fw, fh), false);
-                    // Not zoomed: no full-res frames held but the current
-                    // one's, so `Z` right back is instant (spec §3.6 memory).
-                    full.lock().unwrap().retain_only(&[cur]);
                 }
                 // Prefetch neighbors (fit-size only). thumb_first: true — an
                 // embedded EXIF thumbnail paints the filmstrip tile instantly
