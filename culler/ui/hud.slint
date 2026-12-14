@@ -478,6 +478,97 @@ export component HudHelpHint inherits Rectangle {
     }
 }
 
+// ── bottom-right mini-map while zoomed (DESIGN §4 1b): the whole photo as a
+// thumbnail, everything outside the visible region dimmed, the visible region
+// outlined, zoom % beneath. Stacked above the `? shortcuts` pill (14px inset,
+// 26px tall, so its bottom sits 14 + 26 + 8 above the corner). Geometry comes
+// from Rust: `box-*` are fractions [0,1] of the thumbnail. Pressing/dragging on
+// it reports the photo fraction under the pointer via `pick`. app.slint shows it
+// only while `zoomed && !focus-mode`.
+export component HudMiniMap inherits Rectangle {
+    in property <image> thumb;
+    in property <float> box-x;
+    in property <float> box-y;
+    in property <float> box-w;
+    in property <float> box-h;
+    in property <string> label;
+    callback pick(float, float);
+    background: transparent;
+
+    // 168px on the long side; aspect from the image (guard zero size).
+    property <length> tw: (thumb.width > 0 && thumb.height > 0)
+        ? (thumb.width >= thumb.height ? 168px : 168px * thumb.width / thumb.height) : 168px;
+    property <length> th: (thumb.width > 0 && thumb.height > 0)
+        ? (thumb.width >= thumb.height ? 168px * thumb.height / thumb.width : 168px) : 112px;
+    property <length> bx: root.box-x * root.tw;
+    property <length> by: root.box-y * root.th;
+    property <length> bw: root.box-w * root.tw;
+    property <length> bh: root.box-h * root.th;
+
+    panel := Rectangle {
+        x: parent.width - self.width - 14px;
+        y: parent.height - self.height - 14px - 26px - 8px;
+        width: root.tw + 16px;
+        height: root.th + 16px + 18px;
+        background: Theme.panel-hud;
+        border-radius: Theme.r-md;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        map := Rectangle {
+            x: 8px;
+            y: 8px;
+            width: root.tw;
+            height: root.th;
+            clip: true;
+            Image {
+                source: root.thumb;
+                width: parent.width;
+                height: parent.height;
+                image-fit: fill;
+            }
+            // Four dim rects around the visible box.
+            Rectangle { x: 0px; y: 0px; width: parent.width; height: root.by; background: #00000080; }
+            Rectangle { x: 0px; y: root.by + root.bh; width: parent.width; height: max(0px, parent.height - root.by - root.bh); background: #00000080; }
+            Rectangle { x: 0px; y: root.by; width: root.bx; height: root.bh; background: #00000080; }
+            Rectangle { x: root.bx + root.bw; y: root.by; width: max(0px, parent.width - root.bx - root.bw); height: root.bh; background: #00000080; }
+            Rectangle {
+                x: root.bx;
+                y: root.by;
+                width: root.bw;
+                height: root.bh;
+                background: transparent;
+                border-width: 1.5px;
+                border-color: #ffffff;
+            }
+            TouchArea {
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        root.pick(clamp(self.mouse-x / self.width, 0, 1), clamp(self.mouse-y / self.height, 0, 1));
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        root.pick(clamp(self.mouse-x / self.width, 0, 1), clamp(self.mouse-y / self.height, 0, 1));
+                    }
+                }
+            }
+        }
+        Text {
+            x: 0px;
+            y: root.th + 8px;
+            width: parent.width;
+            height: 18px;
+            text: root.label;
+            font-family: Theme.font-mono;
+            font-size: 10.5px;
+            color: Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
 // ── focus mode's only chrome: a faint bottom-center reminder of how to leave
 // (Enter toggles focus mode — see input.rs `Action::ToggleFocus`). app.slint
 // shows this ONLY while `focus-mode` is on, when every other panel is hidden.

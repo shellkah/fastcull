@@ -3,7 +3,7 @@ import { StartupWindow } from "startup2a.slint";
 import { Loupe } from "loupe.slint";
 import { Filmstrip } from "filmstrip.slint";
 import { FilmstripItem, ApplyPreviewUi, TagSuggestion } from "globals.slint";
-import { HudTopLeft, HudTopRight, HudBottomLeft, TagEntry, HudHelpHint, HudFocusHint } from "hud.slint";
+import { HudTopLeft, HudTopRight, HudBottomLeft, TagEntry, HudHelpHint, HudMiniMap, HudFocusHint } from "hud.slint";
 import { ApplyDialog } from "applydialog.slint";
 import { KeySheet } from "keysheet.slint";
 import { Toast } from "toast.slint";
@@ -28,9 +28,28 @@ export component AppWindow inherits Window {
     background: Theme.bg;
 
     in property <image> current-image;
-    in-out property <bool> zoomed;
-    in-out property <length> pan-x;
-    in-out property <length> pan-y;
+    // Zoom state is owned by Rust (zoom.rs): it sets `zoomed` and the geometry
+    // below; the UI only renders it and reports pointer/key events back.
+    in property <bool> zoomed;
+    in property <length> zoom-x;
+    in property <length> zoom-y;
+    in property <length> zoom-w;
+    in property <length> zoom-h;
+    in property <float> mm-box-x;
+    in property <float> mm-box-y;
+    in property <float> mm-box-w;
+    in property <float> mm-box-h;
+    in property <string> zoom-label;
+    in property <image> minimap-image;
+    out property <length> stage-w: stage.width;
+    out property <length> stage-h: stage.height;
+    callback viewport-changed();
+    callback loupe-drag(length, length);
+    callback loupe-wheel(length, length, length);
+    callback loupe-double-click(length, length);
+    callback minimap-pick(float, float);
+    changed stage-w => { root.viewport-changed(); }
+    changed stage-h => { root.viewport-changed(); }
     // Focus/zen mode (Enter): hide every HUD panel + the filmstrip, leaving only
     // the photo and a faint exit hint. Toggled from main.rs `Action::ToggleFocus`.
     in-out property <bool> focus-mode: false;
@@ -86,7 +105,7 @@ export component AppWindow inherits Window {
     in property <int> toast-code: -1;
     callback show-toast(string, int);
 
-    callback key-pressed(string, bool) -> bool; // (text, ctrl)
+    callback key-pressed(string, bool, bool) -> bool; // (text, ctrl-or-meta, shift)
     callback film-clicked(int);
     // Fired from the decode-pipeline event-loop hop (Task 11 finding 2) after a
     // prefetched neighbor's FIT-target result lands, so the filmstrip repaints
@@ -165,14 +184,16 @@ export component AppWindow inherits Window {
     forward-focus: keyscope;
     keyscope := FocusScope {
         key-pressed(event) => {
-            if (event.text == Key.LeftArrow) { return root.key-pressed("Left", event.modifiers.control) ? accept : reject; }
-            if (event.text == Key.RightArrow) { return root.key-pressed("Right", event.modifiers.control) ? accept : reject; }
-            if (event.text == Key.Backspace) { return root.key-pressed("Backspace", event.modifiers.control) ? accept : reject; }
-            if (event.text == Key.Tab) { return root.key-pressed("Tab", event.modifiers.control) ? accept : reject; }
-            if (event.text == Key.Escape) { return root.key-pressed("Escape", event.modifiers.control) ? accept : reject; }
-            if (event.text == Key.Return) { return root.key-pressed("Return", event.modifiers.control) ? accept : reject; }
-            if (event.text == Key.F11) { return root.key-pressed("F11", event.modifiers.control) ? accept : reject; }
-            return root.key-pressed(event.text, event.modifiers.control) ? accept : reject;
+            if (event.text == Key.LeftArrow) { return root.key-pressed("Left", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
+            if (event.text == Key.UpArrow) { return root.key-pressed("Up", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
+            if (event.text == Key.DownArrow) { return root.key-pressed("Down", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
+            if (event.text == Key.RightArrow) { return root.key-pressed("Right", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
+            if (event.text == Key.Backspace) { return root.key-pressed("Backspace", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
+            if (event.text == Key.Tab) { return root.key-pressed("Tab", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
+            if (event.text == Key.Escape) { return root.key-pressed("Escape", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
+            if (event.text == Key.Return) { return root.key-pressed("Return", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
+            if (event.text == Key.F11) { return root.key-pressed("F11", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
+            return root.key-pressed(event.text, event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject;
         }
         VerticalLayout {
             stage := Rectangle {
@@ -191,8 +212,14 @@ export component AppWindow inherits Window {
                     height: parent.height;
                     source: root.current-image;
                     zoomed: root.zoomed;
-                    pan-x <=> root.pan-x;
-                    pan-y <=> root.pan-y;
+                    zoom-x: root.zoom-x;
+                    zoom-y: root.zoom-y;
+                    zoom-w: root.zoom-w;
+                    zoom-h: root.zoom-h;
+                    drag(dx, dy) => { root.loupe-drag(dx, dy); }
+                    wheel(d, x, y) => { root.loupe-wheel(d, x, y); }
+                    double-clicked(x, y) => { root.loupe-double-click(x, y); }
+                    viewport-changed => { root.viewport-changed(); }
                 }
                 HudTopLeft {
                     visible: !root.focus-mode;
@@ -223,6 +250,18 @@ export component AppWindow inherits Window {
                 // hidden in focus mode with the rest of the chrome.
                 HudHelpHint {
                     visible: !root.focus-mode;
+                }
+                // Zoom mini-map, stacked above the hint; after it so it paints
+                // and hit-tests above the loupe.
+                HudMiniMap {
+                    visible: root.zoomed && !root.focus-mode;
+                    thumb: root.minimap-image;
+                    box-x: root.mm-box-x;
+                    box-y: root.mm-box-y;
+                    box-w: root.mm-box-w;
+                    box-h: root.mm-box-h;
+                    label: root.zoom-label;
+                    pick(fx, fy) => { root.minimap-pick(fx, fy); }
                 }
                 // Focus mode's only chrome: the "press enter to exit" reminder.
                 if root.focus-mode: HudFocusHint { }

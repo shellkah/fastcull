@@ -500,7 +500,7 @@ fn build_culling_ui(
         let dirty = dirty.clone();
         let show_toast = show_toast.clone();
         let applied = applied.clone();
-        app.on_key_pressed(move |text, ctrl| {
+        app.on_key_pressed(move |text, ctrl, shift| {
             let Some(app) = app_w.upgrade() else {
                 return false;
             };
@@ -551,6 +551,7 @@ fn build_culling_ui(
             };
             let mods = input::Modifiers {
                 control: ctrl,
+                shift,
                 ..Default::default()
             };
             let Some(action) = key_to_action(key, mods, ctx) else {
