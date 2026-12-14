@@ -1,7 +1,7 @@
 # FastCull — Design Spec
 
 **Date:** 2026-07-08
-**Status:** Draft — rev 5 (2026-07-27: the Apply dialog's destination now defaults to `<source>/sorted` with a `Choose…` folder picker and an automatic preview; a completed Apply — or a recovery of the session's own interrupted Apply — returns to the startup screen; rev 4 2026-07-10: §8 `Published` journal state closes the cross-FS publish→unlink resume ambiguity, malformed journals refused gracefully, bucket-dir fsyncs make sidecar publishes durable before journal removal; rev 3 2026-07-09: §8 cross-FS durability ordering fixed, journal lifecycle + resume reconciliation specified, in-flight-apply breadcrumb added; rev 2 folded v1 review feedback)
+**Status:** Draft — rev 6 (2026-12-15: smooth loupe zoom — `Z`/`+`/`-`/wheel/double-click, fit…400% in 1.25× steps stopping at 100%, keyboard pan, mini-map, level + spot carry across photos, and a 2-frame full-res cache with next-shot preload); rev 5 (2026-07-27: the Apply dialog's destination now defaults to `<source>/sorted` with a `Choose…` folder picker and an automatic preview; a completed Apply — or a recovery of the session's own interrupted Apply — returns to the startup screen; rev 4 2026-07-10: §8 `Published` journal state closes the cross-FS publish→unlink resume ambiguity, malformed journals refused gracefully, bucket-dir fsyncs make sidecar publishes durable before journal removal; rev 3 2026-07-09: §8 cross-FS durability ordering fixed, journal lifecycle + resume reconciliation specified, in-flight-apply breadcrumb added; rev 2 folded v1 review feedback)
 **Author:** Yoann (with Claude)
 
 ---
@@ -206,7 +206,7 @@ GUI stays swappable.
 
 | Module | Responsibility |
 |---|---|
-| `ui` (`.slint` + glue) | Filmstrip, loupe (fit + sticky 1:1 zoom/pan), HUD (tier, tags, per-tier counts, visited progress), tag entry, filter state, Apply dialog. |
+| `ui` (`.slint` + glue) | Filmstrip, loupe (fit + smooth zoom to 400% with pan and mini-map) *(rev 6)*, HUD (tier, tags, per-tier counts, visited progress), tag entry, filter state, Apply dialog. |
 | `pipeline` | Background decode workers, bounded LRU cache, ±N neighbor prefetch, **generation-counter latest-wins scheduling** (stale requests dropped at dequeue and at delivery); marshals `DecodedImage` → `slint::Image` via `invoke_from_event_loop`. |
 | `input` | Keymap: key → action → mutate `model`. |
 | `main` | Parse source dir + flags, build/resume session, spawn workers, run event loop. |
@@ -296,7 +296,7 @@ Each shot's fileset `{JPEG, RAW?, .xmp?}` is moved as a **group**.
 ```
 ┌───────────────────────────────────────────────┬───────┐
 │                                                │  HUD  │
-│            LOUPE  (fit  ·  1:1 zoom + pan)      │ tier  │
+│            LOUPE  (fit  ·  zoom + pan)          │ tier  │
 │                                                │ tags  │
 │                                                │ 47/312│
 ├───────────────────────────────────────────────┴───────┤
@@ -314,7 +314,10 @@ Each shot's fileset `{JPEG, RAW?, .xmp?}` is moved as a **group**.
 | `` ` `` / `0` | clear → undecided (Rest) |
 | `U` | undo last tier/tag change |
 | `T` | tag entry (autocomplete; comma-separates) |
-| `Z` | toggle 1:1 zoom; **zoom level and pan position persist across prev/next** so a burst can be flipped through comparing focus on the same spot |
+| `Z` | toggle whole photo ↔ zoom *(rev 6)*: first zoom is 2× the fit view, centred; afterwards it returns to the last level + spot. **Level and spot persist across prev/next** (spot relative to the photo, level as % of the displayed source's pixels) so a burst can be flipped through comparing focus on the same spot |
+| `+` / `=`, `-` / `_` | zoom in / out by 1.25× steps, stopping exactly at 100%; range fit…400% *(rev 6)*. Mouse wheel: one notch = one step toward the pointer; double-click zooms to the clicked spot / back to the whole photo |
+| arrows (zoomed) | pan: plain = 1/10 screen, `Shift` = ½ screen, `Ctrl` (`⌘` on macOS) = jump to edge. `Space`/`Backspace`/`Tab` still change photo; `Esc` leaves zoom. Unzoomed, `←`/`→` change photo as before *(rev 6)* |
+| mini-map | bottom-right above the `? shortcuts` pill while zoomed (hidden in focus mode); click/drag it to move *(rev 6)* |
 | `F` | cycle tier filter: All → ≥Keep → ≥Pick → ≥Best → Rejects |
 | `Tab` | jump to next **unvisited** shot |
 | `A` | open Apply dialog (destination + preview + confirm) |
@@ -374,9 +377,11 @@ gold = best, red = reject.
 - **Embedded EXIF thumbnails** for filmstrip first paint — they live in the
   first few KB of each file, so a 2,000-shot strip appears near-instantly even
   from slow media; real scaled decodes refine tiles lazily.
-- Bounded **LRU cache** (memory budget) for fit-size textures. **1:1 decodes
-  bypass it** — a 45 MP frame is ~180 MB of RGBA, so full-res gets a single
-  slot (current shot only) rather than evicting every prefetched neighbor.
+- Bounded **LRU cache** (memory budget) for fit-size textures. **Full-res
+  decodes bypass it** — a 45 MP frame is ~180 MB of RGBA, so full-res gets a
+  separate 2-frame cache *(rev 6)*: while zoomed it holds the current shot plus
+  a preload of the next shot in the direction of travel, rather than evicting
+  every prefetched neighbor. The fit decode shows at once and the full one swaps in.
 - **Prefetch** ±N neighbors so navigation is instant.
 - **Latest-wins scheduling:** a generation counter invalidates stale decode
   requests at dequeue and at delivery, so holding `→` through 50 frames never
@@ -390,7 +395,7 @@ gold = best, red = reject.
 ## 13. Phasing (YAGNI)
 
 **v1**
-- Filmstrip + loupe + sticky 1:1 zoom.
+- Filmstrip + loupe + smooth zoom (level + spot persist) *(rev 6)*.
 - 4 explicit tiers + residual Rest + free-form tags; auto-advance; tier
   filter; undo; visited tracking.
 - Resumable session sidecar (atomic saves).

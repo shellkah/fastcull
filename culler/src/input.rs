@@ -1,5 +1,6 @@
 //! Pure input logic: keymap, filters, actions. Wired into the event loop by main (Task 11).
 
+use crate::zoom::{PanAmount, PanDir};
 use culler_core::model::{Decision, Session, Tier};
 
 /// A semantic key, decoded from the string the Slint FocusScope forwards.
@@ -7,6 +8,8 @@ use culler_core::model::{Decision, Session, Tier};
 pub enum Key {
     Left,
     Right,
+    Up,
+    Down,
     Space,
     Backspace,
     Tab,
@@ -23,18 +26,20 @@ pub struct Modifiers {
     pub alt: bool,
 }
 
-/// Which surface currently owns the keyboard. The loupe keymap is inert unless `Loupe`.
+/// Which surface currently owns the keyboard. The loupe keymap is inert unless `Loupe`
+/// or `LoupeZoomed` (the loupe while zoomed past fit: arrows pan, Esc exits zoom).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InputContext {
     Loupe,
+    LoupeZoomed,
     TagEntry,
     ApplyDialog,
     Help,
 }
 
 /// One user intent. Model-mutating variants are executed by `apply_action`;
-/// UI-only variants (OpenTagEntry, ToggleZoom, ToggleRawPreview, CycleFilter, OpenApply, ForceSave,
-/// ToggleHelp, ToggleFullscreen, ToggleFocus) are dispatched by the ui glue.
+/// UI-only variants (OpenTagEntry, ToggleZoom, ZoomIn, ZoomOut, Pan, ExitZoom, ToggleRawPreview,
+/// CycleFilter, OpenApply, ForceSave, ToggleHelp, ToggleFullscreen, ToggleFocus) are dispatched by the ui glue.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Action {
     Prev,
@@ -44,7 +49,11 @@ pub enum Action {
     Undo,
     OpenTagEntry,
     ToggleZoom,
-    ToggleRawPreview, // r: sticky JPEG<->RAW display source for pairs (UI-only)
+    ZoomIn,                 // + / =: step the zoom level up (UI-only)
+    ZoomOut,                // - / _: step the zoom level down (UI-only)
+    Pan(PanDir, PanAmount), // arrows while zoomed; shift = half viewport, ctrl = to edge
+    ExitZoom,               // Esc while zoomed: back to fit
+    ToggleRawPreview,       // r: sticky JPEG<->RAW display source for pairs (UI-only)
     CycleFilter,
     OpenApply,
     ForceSave,
@@ -59,6 +68,8 @@ pub fn to_key(text: &str) -> Option<Key> {
     match text {
         "Left" => Some(Key::Left),
         "Right" => Some(Key::Right),
+        "Up" => Some(Key::Up),
+        "Down" => Some(Key::Down),
         "Tab" => Some(Key::Tab),
         "Backspace" => Some(Key::Backspace),
         "Escape" => Some(Key::Escape),
@@ -72,8 +83,31 @@ pub fn to_key(text: &str) -> Option<Key> {
 /// Pure §9 keymap. Returns None when a modal (`TagEntry`/`ApplyDialog`) owns keys,
 /// or when the key is unbound.
 pub fn key_to_action(key: Key, mods: Modifiers, ctx: InputContext) -> Option<Action> {
-    if ctx != InputContext::Loupe {
+    if !matches!(ctx, InputContext::Loupe | InputContext::LoupeZoomed) {
         return None;
+    }
+    // While zoomed the arrows pan (Ctrl beats the Ctrl-only early return below).
+    if ctx == InputContext::LoupeZoomed {
+        let dir = match key {
+            Key::Left => Some(PanDir::Left),
+            Key::Right => Some(PanDir::Right),
+            Key::Up => Some(PanDir::Up),
+            Key::Down => Some(PanDir::Down),
+            _ => None,
+        };
+        if let Some(dir) = dir {
+            let amount = if mods.control {
+                PanAmount::Edge
+            } else if mods.shift {
+                PanAmount::Half
+            } else {
+                PanAmount::Step
+            };
+            return Some(Action::Pan(dir, amount));
+        }
+        if key == Key::Escape && !mods.control {
+            return Some(Action::ExitZoom);
+        }
     }
     if mods.control {
         return match key {
@@ -95,6 +129,8 @@ pub fn key_to_action(key: Key, mods: Modifiers, ctx: InputContext) -> Option<Act
         Key::Char('u') | Key::Char('U') => Some(Action::Undo),
         Key::Char('t') | Key::Char('T') => Some(Action::OpenTagEntry),
         Key::Char('z') | Key::Char('Z') => Some(Action::ToggleZoom),
+        Key::Char('+') | Key::Char('=') => Some(Action::ZoomIn),
+        Key::Char('-') | Key::Char('_') => Some(Action::ZoomOut),
         Key::Char('r') | Key::Char('R') => Some(Action::ToggleRawPreview),
         Key::Char('f') | Key::Char('F') => Some(Action::CycleFilter),
         Key::Char('a') | Key::Char('A') => Some(Action::OpenApply),
@@ -205,6 +241,129 @@ mod key_tests {
     const LOUPE: InputContext = InputContext::Loupe;
     fn m() -> Modifiers {
         Modifiers::default()
+    }
+
+    const ZOOMED: InputContext = InputContext::LoupeZoomed;
+    fn shift() -> Modifiers {
+        Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        }
+    }
+    fn ctrl() -> Modifiers {
+        Modifiers {
+            control: true,
+            ..Modifiers::default()
+        }
+    }
+
+    #[test]
+    fn arrows_pan_when_zoomed() {
+        use crate::zoom::{PanAmount, PanDir};
+        for (key, dir) in [
+            (Key::Left, PanDir::Left),
+            (Key::Right, PanDir::Right),
+            (Key::Up, PanDir::Up),
+            (Key::Down, PanDir::Down),
+        ] {
+            assert_eq!(
+                key_to_action(key, m(), ZOOMED),
+                Some(Action::Pan(dir, PanAmount::Step))
+            );
+            assert_eq!(
+                key_to_action(key, shift(), ZOOMED),
+                Some(Action::Pan(dir, PanAmount::Half))
+            );
+            assert_eq!(
+                key_to_action(key, ctrl(), ZOOMED),
+                Some(Action::Pan(dir, PanAmount::Edge))
+            );
+        }
+    }
+
+    #[test]
+    fn arrows_navigate_when_not_zoomed() {
+        assert_eq!(key_to_action(Key::Left, m(), LOUPE), Some(Action::Prev));
+        assert_eq!(key_to_action(Key::Right, m(), LOUPE), Some(Action::Next));
+        assert_eq!(key_to_action(Key::Up, m(), LOUPE), None);
+        assert_eq!(key_to_action(Key::Down, m(), LOUPE), None);
+    }
+
+    #[test]
+    fn space_backspace_tab_navigate_while_zoomed() {
+        assert_eq!(key_to_action(Key::Space, m(), ZOOMED), Some(Action::Next));
+        assert_eq!(
+            key_to_action(Key::Backspace, m(), ZOOMED),
+            Some(Action::Prev)
+        );
+        assert_eq!(
+            key_to_action(Key::Tab, m(), ZOOMED),
+            Some(Action::NextUnvisited)
+        );
+    }
+
+    #[test]
+    fn zoom_keys() {
+        for ctx in [LOUPE, ZOOMED] {
+            for mods in [m(), shift()] {
+                for c in ['+', '='] {
+                    assert_eq!(key_to_action(Key::Char(c), mods, ctx), Some(Action::ZoomIn));
+                }
+                for c in ['-', '_'] {
+                    assert_eq!(
+                        key_to_action(Key::Char(c), mods, ctx),
+                        Some(Action::ZoomOut)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn esc_exits_zoom_only_when_zoomed() {
+        assert_eq!(
+            key_to_action(Key::Escape, m(), ZOOMED),
+            Some(Action::ExitZoom)
+        );
+        assert_eq!(key_to_action(Key::Escape, m(), LOUPE), None);
+    }
+
+    #[test]
+    fn tier_and_command_keys_work_while_zoomed() {
+        for c in ['1', 'x', 'z', 'r', 't', 'a'] {
+            assert_eq!(
+                key_to_action(Key::Char(c), m(), ZOOMED),
+                key_to_action(Key::Char(c), m(), LOUPE)
+            );
+            assert!(key_to_action(Key::Char(c), m(), ZOOMED).is_some());
+        }
+        assert_eq!(
+            key_to_action(Key::Char('s'), ctrl(), ZOOMED),
+            Some(Action::ForceSave)
+        );
+        assert_eq!(
+            key_to_action(Key::Char('s'), ctrl(), LOUPE),
+            Some(Action::ForceSave)
+        );
+    }
+
+    #[test]
+    fn modal_contexts_stay_inert() {
+        for ctx in [
+            InputContext::TagEntry,
+            InputContext::ApplyDialog,
+            InputContext::Help,
+        ] {
+            for key in [Key::Left, Key::Up, Key::Down, Key::Char('+'), Key::Escape] {
+                assert_eq!(key_to_action(key, m(), ctx), None);
+            }
+        }
+    }
+
+    #[test]
+    fn to_key_decodes_up_down() {
+        assert_eq!(to_key("Up"), Some(Key::Up));
+        assert_eq!(to_key("Down"), Some(Key::Down));
     }
 
     #[test]
@@ -586,6 +745,10 @@ pub fn apply_action(action: Action, session: &mut Session, auto_advance: bool, f
         // UI-only — the ui glue handles these; no model mutation here.
         Action::OpenTagEntry
         | Action::ToggleZoom
+        | Action::ZoomIn
+        | Action::ZoomOut
+        | Action::Pan(..)
+        | Action::ExitZoom
         | Action::ToggleRawPreview
         | Action::CycleFilter
         | Action::OpenApply
@@ -719,6 +882,10 @@ mod action_tests {
             Action::ToggleHelp,
             Action::ToggleFullscreen,
             Action::ToggleFocus,
+            Action::ZoomIn,
+            Action::ZoomOut,
+            Action::Pan(crate::zoom::PanDir::Left, crate::zoom::PanAmount::Step),
+            Action::ExitZoom,
         ] {
             apply_action(a, &mut s, true, Filter::All);
         }

@@ -85,8 +85,10 @@ export component KeySheet inherits Rectangle {
         // for width. Content is static (6 groups, fixed row counts), so a fixed
         // height sized to fit it is exact, not an approximation. 500px fits the
         // VIEW & TAGS group after its two added rows (enter/focus + F11).
-        // +32px for r (RAW/JPEG toggle) row added in Task 8.
-        height: 532px;
+        // +32px for r (RAW/JPEG toggle) row added in Task 8. +96px for the
+        // three zoom rows (+ −, arrows, esc): at 532px the group's last rows
+        // were clipped (content is ~604px tall).
+        height: 628px;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         background: Theme.panel-dialog;
@@ -165,7 +167,13 @@ export component KeySheet inherits Rectangle {
                     KeyGroup {
                         title: "VIEW & TAGS";
                         KeyRow { keycap: "T"; desc: "tag entry (autocomplete; comma-separates)"; }
-                        KeyRow { keycap: "Z"; desc: "toggle 1:1 zoom (zoom + pan persist)"; }
+                        KeyRow { keycap: "Z"; desc: "toggle zoom (level + spot persist)"; }
+                        KeyRow { keycap: "+ −"; desc: "zoom"; }
+                        // "if", not "when": Plex Mono has no ⌘, and a full-width
+                        // fallback glyph would push the longer wording past the
+                        // 640px panel (this row is the left column's widest).
+                        KeyRow { keycap: "← → ↑ ↓"; cap-width: 78px; desc: "pan if zoomed (shift ×5, ctrl/⌘ edge)"; }
+                        KeyRow { keycap: "esc"; desc: "leave zoom"; }
                         KeyRow { keycap: "r"; desc: "RAW / JPEG preview toggle"; }
                         KeyRow { keycap: "enter"; cap-width: 62px; desc: "focus mode (hide all HUD)"; }
                         KeyRow { keycap: "F11"; desc: "toggle fullscreen"; }

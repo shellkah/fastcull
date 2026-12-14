@@ -200,6 +200,7 @@ Photo full-bleed `fit`; chrome floats as `panel-hud` overlays inset **14px** fro
 - **top-right** (Build): per-tier **counts pill** — 5× `dot(6px) + number`, order best·pick·keep·rest·reject — then the current-tier **badge** `PICK` (`accent-primary` fill, `on-accent` text, r-md, shadow `0 2px 8px/.4`). Badge color = current tier.
 - **bottom-left panel** (mixed): tag chips (Build — chip-bg r-sm, `text-2`) · **histogram** 30 bars `rgba(255,255,255,.32)` (Defer) · **EXIF line** `1/250s · ƒ2.8 · ISO 400 · 85mm` (Defer).
 - **bottom-right** (Optional): `?` help button — 30px circle, `panel-hud`, border `.12`.
+- **mini-map** (Build): shown only while zoomed, hidden in focus mode. `panel-hud` r-md, 1px `border`, 168px long side, inset **14px** from the right edge and stacked above the `?` pill. Outside-visible area dimmed `#00000080`; visible region a 1.5px white box; Mono 10.5 zoom-% label. Click/drag moves the view.
 - **bottom filmstrip** (Build): virtualized strip of 84×56 tiles, tier **dot** badge top-right, unvisited-rest dimmed `.4`, **current** tile outlined `2px #e8e9ea`; right side `seen 1204/2000` + a `accent-confirm` progress bar. Panel is `panel-hud`, r-lg.
 
 ### 2a — Startup · `screens/2a-startup.png` · Task 11
@@ -276,7 +277,7 @@ build past v1. Classification:
 
 | Element | v1? | Note |
 |---|---|---|
-| Loupe fit + 1:1 zoom/pan, filmstrip (color + dots + dim + current outline + progress) | **Build** | Spec core. |
+| Loupe fit + smooth zoom/pan (to 400%) + mini-map, filmstrip (color + dots + dim + current outline + progress) | **Build** | Spec core. |
 | HUD: tier badge, tags, per-tier counts, seen progress | **Build** | Spec §9. |
 | Tag entry + autocomplete | **Build** | Spec §9 (`all_tags`). |
 | Apply dialog (dest guard, per-bucket, collision/leftover/xmp/free-space, confirm) | **Build** | Spec §6. |

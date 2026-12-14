@@ -2,9 +2,12 @@
 
 use crate::input::{Filter, passes};
 use crate::pipeline::to_slint_image;
+use crate::zoom::{self, ZoomState};
 use culler_core::decode::DecodedImage;
 use culler_core::model::{Decision, Session};
 use slint::{ModelRc, VecModel};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 /// What the loupe is actually displaying for a shot.
@@ -166,9 +169,12 @@ pub fn refresh_filmstrip(
 /// Number of luma-histogram bars in the bottom-left HUD panel (DESIGN §4 1b).
 pub const HISTOGRAM_BINS: usize = 30;
 
-/// Marshal a decoded fit image onto the loupe (called from the event loop).
-pub fn set_loupe(app: &crate::AppWindow, img: &DecodedImage) {
-    app.set_current_image(to_slint_image(img));
+/// Marshal a decoded image (fit or full-res) onto the loupe (called from the
+/// event loop). Returns the `slint::Image` it set, so the caller can hand the
+/// same texture to the mini-map without a second conversion.
+pub fn set_loupe(app: &crate::AppWindow, img: &DecodedImage) -> slint::Image {
+    let image = to_slint_image(img);
+    app.set_current_image(image.clone());
     // Luma histogram (DESIGN §4 1b): recomputed from the same decoded buffer
     // we're displaying, so it always tracks the shot on screen. Cheap —
     // `luma_histogram` samples at most ~200k px — and set_loupe fires only for
@@ -176,6 +182,101 @@ pub fn set_loupe(app: &crate::AppWindow, img: &DecodedImage) {
     // neighbors. Pushed as normalized [0,1] bar heights the .slint scales.
     let hist = culler_core::histogram::luma_histogram(img, HISTOGRAM_BINS);
     app.set_histogram(ModelRc::from(Rc::new(VecModel::from(hist))));
+    image
+}
+
+/// Blank the loupe while nothing of the current shot is decoded yet, and its
+/// histogram with it so the previous photo's doesn't linger under the blank.
+pub fn clear_loupe(app: &crate::AppWindow) {
+    app.set_current_image(slint::Image::default());
+    app.set_histogram(ModelRc::default());
+}
+
+/// Full-resolution size of the file the loupe shows for the current shot, once
+/// a decode of that exact path has reported it (`DecodeResult::source_dims`).
+/// Keyed by path, so the RAW preview and the JPEG of a pair never share dims.
+pub fn current_dims(
+    session: &Session,
+    prefer_raw: bool,
+    dims: &HashMap<PathBuf, (u32, u32)>,
+) -> Option<(u32, u32)> {
+    let shot = session.shots.get(session.current)?;
+    dims.get(decode_path(shot, prefer_raw)).copied()
+}
+
+/// The zoomed photo's placement in Slint's logical px (`x/y/w/h`), the
+/// mini-map's visible box (photo fractions) and the zoom readout.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZoomGeometry {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub box_x: f32,
+    pub box_y: f32,
+    pub box_w: f32,
+    pub box_h: f32,
+    pub label: String,
+}
+
+/// Where the zoomed photo goes for a `stage` of logical size `(w, h)` at
+/// display scale factor `sf`, or `None` when the loupe must show the fit view
+/// instead: zoom is off, the shot's source size `dims` is not known yet, or the
+/// stage has no size. The zoom model works in physical px (so `100%` is one
+/// screen pixel per photo pixel); this converts its layout back to logical px.
+pub fn zoom_geometry(
+    z: &ZoomState,
+    dims: Option<(u32, u32)>,
+    stage: (f32, f32),
+    sf: f32,
+) -> Option<ZoomGeometry> {
+    if !z.active || !sf.is_finite() || sf <= 0.0 {
+        return None;
+    }
+    let (pw, ph) = dims?;
+    let photo = zoom::Size {
+        w: pw as f32,
+        h: ph as f32,
+    };
+    let vp = zoom::Size {
+        w: stage.0 * sf,
+        h: stage.1 * sf,
+    };
+    let l = z.layout(photo, vp)?;
+    Some(ZoomGeometry {
+        x: l.x / sf,
+        y: l.y / sf,
+        w: l.w / sf,
+        h: l.h / sf,
+        box_x: l.box_x,
+        box_y: l.box_y,
+        box_w: l.box_w,
+        box_h: l.box_h,
+        label: zoom::label(l.scale),
+    })
+}
+
+/// Push the zoom view onto the loupe and mini-map. Reads the stage size live
+/// (Slint's `changed` handlers don't fire at init, so it is never cached).
+/// `zoomed` is true only while zoom is on AND the shot's source size is known;
+/// otherwise the loupe shows the fit view (geometry left as it was, unused).
+pub fn apply_zoom_layout(app: &crate::AppWindow, z: &ZoomState, dims: Option<(u32, u32)>, sf: f32) {
+    let stage = (app.get_stage_w(), app.get_stage_h());
+    match zoom_geometry(z, dims, stage, sf) {
+        Some(g) => {
+            app.set_zoom_x(g.x);
+            app.set_zoom_y(g.y);
+            app.set_zoom_w(g.w);
+            app.set_zoom_h(g.h);
+            app.set_mm_box_x(g.box_x);
+            app.set_mm_box_y(g.box_y);
+            app.set_mm_box_w(g.box_w);
+            app.set_mm_box_h(g.box_h);
+            app.set_zoom_label(g.label.into());
+            app.set_zoomed(true);
+        }
+        None => app.set_zoomed(false),
+    }
 }
 
 /// Autocomplete rows for the tag entry (DESIGN §4 2f). Given the global
@@ -318,43 +419,6 @@ pub fn hud_text(session: &Session, filter: Filter, show_raw: bool) -> HudText {
         showing_raw,
         position,
         exif,
-    }
-}
-
-/// Sticky loupe zoom/pan. Both `zoomed` and pan persist across prev/next so the
-/// same crop can be compared through a burst (§9).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ZoomState {
-    pub zoomed: bool,
-    // Exercised by `zoom_tests` (pan persists across toggle/navigate); the
-    // live pan offset is actually owned by app.slint's own two-way-bound
-    // `pan-x`/`pan-y` properties (see Loupe's drag gesture), so these fields
-    // are unread by production Rust code.
-    #[allow(dead_code)]
-    pub pan_x: f32,
-    #[allow(dead_code)]
-    pub pan_y: f32,
-}
-
-impl ZoomState {
-    /// `Z`: flip 1:1 zoom, leaving pan untouched.
-    pub fn toggle(&mut self) {
-        self.zoomed = !self.zoomed;
-    }
-
-    /// Navigating to another shot keeps zoom + pan exactly as they were.
-    pub fn on_navigate(&mut self) {
-        // Intentionally a no-op: persistence IS the behavior. Kept explicit so a
-        // future "reset pan on navigate" option has an obvious home.
-    }
-
-    /// Which decode target the loupe needs right now.
-    pub fn target(&self, fit_w: u32, fit_h: u32) -> culler_core::decode::TargetSize {
-        if self.zoomed {
-            culler_core::decode::TargetSize::Full // bypasses the LRU cache (dedicated slot)
-        } else {
-            culler_core::decode::TargetSize::Fit(fit_w, fit_h)
-        }
     }
 }
 
@@ -603,6 +667,87 @@ mod raw_source_tests {
         assert!(hr.showing_raw);
         assert_eq!(hr.filename, "DSCF2.RAF");
     }
+
+    #[test]
+    fn current_dims_follow_the_displayed_path() {
+        let s = one_shot_session(shot(Some("/s/S.JPG"), Some("/s/S.RAF")));
+        let mut dims = std::collections::HashMap::new();
+        assert_eq!(current_dims(&s, false, &dims), None);
+        dims.insert(std::path::PathBuf::from("/s/S.JPG"), (6000, 4000));
+        assert_eq!(current_dims(&s, false, &dims), Some((6000, 4000)));
+        // The RAW preview is a different file: unknown until it decodes.
+        assert_eq!(current_dims(&s, true, &dims), None);
+        dims.insert(std::path::PathBuf::from("/s/S.RAF"), (1920, 1280));
+        assert_eq!(current_dims(&s, true, &dims), Some((1920, 1280)));
+    }
+}
+
+#[cfg(test)]
+mod zoom_layout_tests {
+    use super::*;
+    use crate::zoom::Size;
+
+    const DIMS: (u32, u32) = (6000, 4000);
+    const PHOTO: Size = Size {
+        w: 6000.0,
+        h: 4000.0,
+    };
+
+    /// Zoom entered on a `vp`-physical-px viewport (first `Z`: 2x fit, centred).
+    fn zoomed_on(vp: Size) -> ZoomState {
+        let mut z = ZoomState::default();
+        z.toggle(PHOTO, vp);
+        z
+    }
+
+    #[test]
+    fn geometry_is_physical_layout_over_scale_factor() {
+        // 800x500 logical at sf 2 = 1600x1000 physical: fit 0.25, first Z 0.5.
+        let z = zoomed_on(Size {
+            w: 1600.0,
+            h: 1000.0,
+        });
+        let g = zoom_geometry(&z, Some(DIMS), (800.0, 500.0), 2.0).unwrap();
+        // Photo 3000x2000 physical, centred: x = 800 - 1500, y = 500 - 1000.
+        assert_eq!((g.w, g.h), (1500.0, 1000.0));
+        assert_eq!((g.x, g.y), (-350.0, -250.0));
+        // The box is in photo fractions, independent of the scale factor:
+        // 1600 of 3000 px wide, 1000 of 2000 px tall, centred.
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        assert!(close(g.box_w, 1600.0 / 3000.0) && close(g.box_h, 0.5));
+        assert!(close(g.box_x, 0.5 - 800.0 / 3000.0) && close(g.box_y, 0.25));
+        // % of source pixels per PHYSICAL screen pixel.
+        assert_eq!(g.label, "50%");
+    }
+
+    #[test]
+    fn same_view_at_sf_1_is_the_physical_layout() {
+        let z = zoomed_on(Size {
+            w: 1600.0,
+            h: 1000.0,
+        });
+        let g = zoom_geometry(&z, Some(DIMS), (1600.0, 1000.0), 1.0).unwrap();
+        assert_eq!((g.x, g.y, g.w, g.h), (-700.0, -500.0, 3000.0, 2000.0));
+        assert_eq!(g.label, "50%");
+    }
+
+    #[test]
+    fn fit_view_when_off_unknown_or_unsized() {
+        let vp = Size {
+            w: 1600.0,
+            h: 1000.0,
+        };
+        assert_eq!(
+            zoom_geometry(&ZoomState::default(), Some(DIMS), (800.0, 500.0), 2.0),
+            None
+        );
+        let z = zoomed_on(vp);
+        // R6: zoom stays on, but nothing to lay out until the dims land.
+        assert_eq!(zoom_geometry(&z, None, (800.0, 500.0), 2.0), None);
+        assert_eq!(zoom_geometry(&z, Some((0, 0)), (800.0, 500.0), 2.0), None);
+        assert_eq!(zoom_geometry(&z, Some(DIMS), (0.0, 0.0), 2.0), None);
+        assert_eq!(zoom_geometry(&z, Some(DIMS), (800.0, 500.0), 0.0), None);
+    }
 }
 
 #[cfg(test)]
@@ -718,36 +863,5 @@ mod color_tests {
         let (indices, cur_off) = build_filmstrip_window(&s, Filter::Keep, 5);
         assert_eq!(indices, vec![0, 2, 4, 6, 8]);
         assert_eq!(indices[cur_off], 4);
-    }
-}
-
-#[cfg(test)]
-mod zoom_tests {
-    use super::*;
-
-    #[test]
-    fn toggle_flips_zoom_but_keeps_pan() {
-        let mut z = ZoomState::default();
-        assert!(!z.zoomed);
-        z.pan_x = 120.0;
-        z.pan_y = -40.0;
-        z.toggle();
-        assert!(z.zoomed);
-        // toggling zoom must NOT reset the pan
-        assert_eq!(z.pan_x, 120.0);
-        assert_eq!(z.pan_y, -40.0);
-    }
-
-    #[test]
-    fn navigation_preserves_zoom_and_pan() {
-        let mut z = ZoomState {
-            zoomed: true,
-            pan_x: 200.0,
-            pan_y: 55.0,
-        };
-        z.on_navigate(); // moving to another shot
-        assert!(z.zoomed); // still zoomed
-        assert_eq!(z.pan_x, 200.0); // pan sticky across prev/next
-        assert_eq!(z.pan_y, 55.0);
     }
 }

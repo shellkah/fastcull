@@ -36,7 +36,7 @@ journal.
 - **Crash-safe Apply** — moves are journaled; an interrupted Apply is detected on
   next launch and offered for resume.
 - **Free-form tags** — comma-separated, with autocomplete, written as XMP.
-- **Loupe & histogram HUD** — zoom to 1:1, EXIF line, luma histogram.
+- **Loupe & histogram HUD** — smooth zoom (fit to 400%, mini-map, full-res preload), EXIF line, luma histogram.
 - **Writes standard sidecars** — `dc:subject` keywords + `xmp:Rating`, readable
   by Lightroom / darktable / Bridge.
 
@@ -154,12 +154,14 @@ summary, ready for the next shoot.
 | `→` / `Space` | Next shot | `1` | Keep |
 | `←` / `Backspace` | Previous shot | `2` | Pick |
 | `Tab` | Next unvisited | `3` | Best |
-| `Z` | Zoom / loupe | `X` | Reject |
+| `Z` | Toggle zoom (level + spot persist) | `X` | Reject |
 | `R` | Toggle RAW / JPEG preview | `` ` `` / `0` | Rest (clear tier) |
 | `F` | Cycle filter | `U` | Undo last decision |
 | `Return` | Toggle loupe focus | `T` | Add tags |
 | `F11` | Fullscreen | `A` | **Apply** |
-| `?` | Key sheet / help | `Ctrl`+`S` | Force-save session |
+| `+` / `-` | Zoom in / out (steps; stops at 100%) | `Ctrl`+`S` | Force-save session |
+| Arrows (zoomed) | Pan; `Shift` = half screen, `Ctrl`/`⌘` = edge | `?` | Key sheet / help |
+| `Esc` | Leave zoom | `Esc` (in an overlay) | Close key sheet / Apply dialog / tag entry |
 
 ### Destination layout
 

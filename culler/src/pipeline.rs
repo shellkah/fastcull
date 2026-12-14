@@ -130,7 +130,7 @@ mod scheduler_tests {
     }
 }
 
-use culler_core::decode::{DecodedImage, TargetSize, decode, embedded_thumbnail};
+use culler_core::decode::{DecodedImage, TargetSize, decode_with_source_dims, embedded_thumbnail};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -140,7 +140,7 @@ struct CacheEntry {
 }
 
 /// Memory-budgeted LRU of fit-size RGBA textures, keyed by shot index.
-/// Full/1:1 decodes never enter here (see Task 7's dedicated slot).
+/// Full-resolution decodes never enter here (they go to `FullCache`).
 pub struct LruCache {
     budget: usize,
     used: usize,
@@ -294,7 +294,7 @@ mod cache_tests {
 }
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -312,6 +312,11 @@ pub struct DecodeResult {
     pub req: Request,
     pub target: TargetSize,
     pub image: Arc<DecodedImage>,
+    /// The photo this result was decoded from.
+    pub path: PathBuf,
+    /// Full-resolution oriented size; `None` for the EXIF-thumbnail fast path
+    /// and for placeholders (neither knows the real source size).
+    pub source_dims: Option<(u32, u32)>,
 }
 
 /// Marshal straight-RGBA8 into a `slint::Image` (the ONLY such conversion in the app).
@@ -364,13 +369,17 @@ impl Pipeline {
                             req: job.req,
                             target: job.target,
                             image: Arc::new(t),
+                            path: job.path.clone(),
+                            source_dims: None,
                         });
                     }
-                    match decode(&job.path, job.target) {
-                        Ok(img) => on_ready(DecodeResult {
+                    match decode_with_source_dims(&job.path, job.target) {
+                        Ok((img, dims)) => on_ready(DecodeResult {
                             req: job.req,
                             target: job.target,
                             image: Arc::new(img),
+                            path: job.path.clone(),
+                            source_dims: Some(dims),
                         }),
                         Err(e) => {
                             // I1 follow-up: placeholder only for the current shot
@@ -381,6 +390,8 @@ impl Pipeline {
                                     req: job.req,
                                     target: job.target,
                                     image: Arc::new(placeholder_image()),
+                                    path: job.path.clone(),
+                                    source_dims: None,
                                 });
                             }
                             eprintln!("decode {:?} failed: {:?}", job.path, e);
@@ -412,28 +423,451 @@ impl Pipeline {
     }
 }
 
-/// Single dedicated slot for the current 1:1/Full frame, kept OUT of the LRU so a
-/// ~180 MB RGBA decode never evicts prefetched fit-size neighbors (§12).
-#[derive(Default)]
-pub struct FullSlot {
-    pub index: Option<usize>,
-    pub image: Option<Arc<DecodedImage>>,
+/// Two-frame cache of full-resolution decodes (current + preloaded next), kept OUT
+/// of the fit-size LRU so a ~180 MB RGBA decode never evicts prefetched neighbors
+/// (§12). Keyed by (index, decode path) so a RAW/JPEG toggle never serves the
+/// wrong source. Oldest-inserted is evicted first.
+pub struct FullCache {
+    cap: usize,
+    /// Oldest first.
+    entries: Vec<(usize, PathBuf, Arc<DecodedImage>)>,
 }
 
-impl FullSlot {
-    /// Store the full decode for `index`, replacing any prior one.
-    pub fn set(&mut self, index: usize, image: Arc<DecodedImage>) {
-        self.index = Some(index);
-        self.image = Some(image);
+impl FullCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            entries: Vec::new(),
+        }
     }
 
-    /// The stored full image iff it is for `index`.
-    pub fn get(&self, index: usize) -> Option<Arc<DecodedImage>> {
-        if self.index == Some(index) {
-            self.image.clone()
-        } else {
-            None
+    /// The cached full decode of `path` at `index`, if any.
+    pub fn get(&self, index: usize, path: &Path) -> Option<Arc<DecodedImage>> {
+        self.entries
+            .iter()
+            .find(|(i, p, _)| *i == index && p == path)
+            .map(|(_, _, img)| img.clone())
+    }
+
+    /// Insert as newest; replaces an existing (index, path) entry, else evicts
+    /// the oldest at capacity.
+    pub fn put(&mut self, index: usize, path: PathBuf, img: Arc<DecodedImage>) {
+        self.entries
+            .retain(|(i, p, _)| !(*i == index && *p == path));
+        if self.cap > 0 && self.entries.len() >= self.cap {
+            self.entries.remove(0);
         }
+        self.entries.push((index, path, img));
+    }
+
+    /// Drop every entry whose index is not in `keep` (any path).
+    pub fn retain_only(&mut self, keep: &[usize]) {
+        self.entries.retain(|(i, _, _)| keep.contains(i));
+    }
+}
+
+/// What the loupe shows right after a navigation while zoomed, before the new
+/// photo's own decode lands: never the previous photo.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Interim {
+    Full,
+    Fit,
+    Clear,
+}
+
+pub fn interim(full_cached: bool, fit_cached: bool) -> Interim {
+    if full_cached {
+        Interim::Full
+    } else if fit_cached {
+        Interim::Fit
+    } else {
+        Interim::Clear
+    }
+}
+
+/// What `request_current` does to the loupe while zoomed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ZoomedPaint {
+    /// Paint the cached full-res frame.
+    Full,
+    /// Paint the cached fit decode (soft until the full-res one lands).
+    Fit,
+    /// Blank the loupe: what is up is not this shot.
+    Clear,
+    /// Leave the screen alone: it already shows this shot.
+    Keep,
+}
+
+/// The zoomed paint decision. `same`: the request is for the shot + file
+/// already requested. `painted` / `showing_full`: the loupe holds an image of
+/// that shot / its full-res frame (as last recorded). What is on screen counts
+/// only when `same` — after a navigation it is the previous shot, however it
+/// got there, so it is replaced or blanked, never kept.
+pub fn zoomed_paint(i: Interim, same: bool, painted: bool, showing_full: bool) -> ZoomedPaint {
+    let painted = same && painted;
+    if painted && showing_full {
+        return ZoomedPaint::Keep; // the sharpest image is already up
+    }
+    match i {
+        Interim::Full => ZoomedPaint::Full,
+        Interim::Fit => ZoomedPaint::Fit,
+        Interim::Clear if painted => ZoomedPaint::Keep,
+        Interim::Clear => ZoomedPaint::Clear,
+    }
+}
+
+/// Shot indices whose full-res frames are worth holding (spec §3.6 memory
+/// bound): the current one, plus the preload while zoomed. The delivery hop
+/// drops any other full decode rather than let a late one evict these.
+pub fn full_keep(cur: usize, preload: Option<usize>, zoomed: bool) -> Vec<usize> {
+    let mut keep = vec![cur];
+    if zoomed {
+        keep.extend(preload);
+    }
+    keep
+}
+
+/// A decode result as seen by the delivery hop. `fresh` is the caller's
+/// `is_fresh_delivery` result. `real`: a decode of the file itself
+/// (`source_dims` known), not an EXIF thumbnail or a failed decode's
+/// placeholder.
+pub struct Delivery<'a> {
+    pub index: usize,
+    pub path: &'a Path,
+    pub full: bool,
+    pub fresh: bool,
+    pub real: bool,
+}
+
+/// What the loupe is showing right now.
+pub struct Shown<'a> {
+    pub index: usize,
+    pub path: &'a Path,
+    pub zoomed: bool,
+    pub showing_full: bool,
+}
+
+/// Whether a delivery may paint. Full ignores generation on purpose: an in-flight
+/// preload that lands after the user navigated onto it paints rather than being
+/// decoded twice — but only once (an R5 duplicate's second result would be a
+/// second ~180 MB marshal of the frame already up), and never a failed decode's
+/// placeholder over a good fit. Fit keeps the I2 freshness rule and never
+/// overwrites a Full frame already on screen; a stale Fit paints only if it is
+/// the shown shot's own real decode (it replaces an EXIF-thumbnail interim).
+pub fn should_paint(d: &Delivery, now: &Shown) -> bool {
+    let shown = d.index == now.index && d.path == now.path;
+    if d.full {
+        d.real && now.zoomed && shown && !now.showing_full
+    } else if d.fresh {
+        !(now.zoomed && now.showing_full)
+    } else {
+        d.real && shown && !now.showing_full
+    }
+}
+
+/// Whether a full-res delivery may enter `FullCache`: a real decode (a cached
+/// placeholder would be served forever and never retried) of a shot in the
+/// keep-set (R8).
+pub fn cache_full(d: &Delivery, keep: &[usize]) -> bool {
+    d.full && d.real && keep.contains(&d.index)
+}
+
+/// What `request_current` does to the mini-map while zoomed. It only ever
+/// shows a fit-size decode: the full-res frame would be a second ~180 MB
+/// texture (and an aliased one) for a 168 px thumbnail.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MiniMapPaint {
+    /// Show this shot's cached fit decode.
+    Fit,
+    /// Leave it: it already holds this shot's fit, or nothing.
+    Keep,
+    /// Empty it until this shot's fit decode lands.
+    Clear,
+}
+
+/// `same` / `painted` as for `zoomed_paint`, read before this request paints:
+/// while this shot is up, every paint of it also set the mini-map to its fit
+/// (or left it empty), so keeping it is safe; after a navigation it holds the
+/// previous shot's.
+pub fn minimap_paint(fit_cached: bool, same: bool, painted: bool) -> MiniMapPaint {
+    if fit_cached {
+        MiniMapPaint::Fit
+    } else if same && painted {
+        MiniMapPaint::Keep
+    } else {
+        MiniMapPaint::Clear
+    }
+}
+
+#[cfg(test)]
+mod full_cache_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn img() -> Arc<DecodedImage> {
+        Arc::new(DecodedImage {
+            w: 1,
+            h: 1,
+            rgba: vec![0; 4],
+        })
+    }
+
+    #[test]
+    fn full_cache_misses_on_other_path() {
+        let mut c = FullCache::new(2);
+        c.put(3, PathBuf::from("a.jpg"), img());
+        assert!(c.get(3, Path::new("a.jpg")).is_some());
+        assert!(c.get(3, Path::new("a.raf")).is_none());
+        assert!(c.get(4, Path::new("a.jpg")).is_none());
+    }
+
+    #[test]
+    fn full_cache_evicts_oldest_at_cap() {
+        let mut c = FullCache::new(2);
+        c.put(1, PathBuf::from("1.jpg"), img());
+        c.put(2, PathBuf::from("2.jpg"), img());
+        c.put(3, PathBuf::from("3.jpg"), img());
+        assert!(c.get(1, Path::new("1.jpg")).is_none());
+        assert!(c.get(2, Path::new("2.jpg")).is_some());
+        assert!(c.get(3, Path::new("3.jpg")).is_some());
+        // Re-put counts as newest: 2 survives the next insert, 3 goes.
+        c.put(2, PathBuf::from("2.jpg"), img());
+        c.put(4, PathBuf::from("4.jpg"), img());
+        assert!(c.get(3, Path::new("3.jpg")).is_none());
+        assert!(c.get(2, Path::new("2.jpg")).is_some());
+        assert!(c.get(4, Path::new("4.jpg")).is_some());
+    }
+
+    #[test]
+    fn retain_only_drops_others() {
+        let mut c = FullCache::new(2);
+        c.put(1, PathBuf::from("1.jpg"), img());
+        c.put(2, PathBuf::from("2.jpg"), img());
+        c.retain_only(&[2, 9]);
+        assert!(c.get(1, Path::new("1.jpg")).is_none());
+        assert!(c.get(2, Path::new("2.jpg")).is_some());
+    }
+
+    #[test]
+    fn interim_prefers_full_then_fit() {
+        assert_eq!(interim(true, true), Interim::Full);
+        assert_eq!(interim(true, false), Interim::Full);
+        assert_eq!(interim(false, true), Interim::Fit);
+    }
+
+    #[test]
+    fn interim_clears_when_nothing_cached() {
+        assert_eq!(interim(false, false), Interim::Clear);
+    }
+
+    #[test]
+    fn zoomed_paint_never_keeps_another_shots_image() {
+        // Navigation (`!same`): whatever is up — even a full frame — is the
+        // previous shot's, so it is replaced or blanked.
+        for (painted, full) in [(false, false), (true, false), (true, true)] {
+            assert_eq!(
+                zoomed_paint(Interim::Clear, false, painted, full),
+                ZoomedPaint::Clear
+            );
+            assert_eq!(
+                zoomed_paint(Interim::Fit, false, painted, full),
+                ZoomedPaint::Fit
+            );
+            assert_eq!(
+                zoomed_paint(Interim::Full, false, painted, full),
+                ZoomedPaint::Full
+            );
+        }
+    }
+
+    #[test]
+    fn zoomed_paint_blanks_a_stale_screen_on_the_same_request() {
+        // The review repro: unzoomed nav to B with no fit cached leaves A up
+        // (`same` but not `painted`); Z / + / wheel must blank, not zoom A.
+        assert_eq!(
+            zoomed_paint(Interim::Clear, true, false, false),
+            ZoomedPaint::Clear
+        );
+        // Stale `showing_full` without `painted` is not trusted either.
+        assert_eq!(
+            zoomed_paint(Interim::Clear, true, false, true),
+            ZoomedPaint::Clear
+        );
+    }
+
+    #[test]
+    fn zoomed_paint_keeps_this_shot_when_nothing_better_is_cached() {
+        // E.g. Z on a shot whose fit is up but already left the LRU.
+        assert_eq!(
+            zoomed_paint(Interim::Clear, true, true, false),
+            ZoomedPaint::Keep
+        );
+        // Its full frame is up: never re-marshal it or downgrade to the fit.
+        for i in [Interim::Full, Interim::Fit, Interim::Clear] {
+            assert_eq!(zoomed_paint(i, true, true, true), ZoomedPaint::Keep);
+        }
+        // A fit is up but a full frame is cached: upgrade.
+        assert_eq!(
+            zoomed_paint(Interim::Full, true, true, false),
+            ZoomedPaint::Full
+        );
+    }
+
+    #[test]
+    fn full_keep_is_current_plus_preload_only_while_zoomed() {
+        assert_eq!(full_keep(5, Some(6), true), vec![5, 6]);
+        assert_eq!(full_keep(5, None, true), vec![5]);
+        assert_eq!(full_keep(5, Some(6), false), vec![5]);
+        assert_eq!(full_keep(5, None, false), vec![5]);
+    }
+
+    /// A real decode (source size known).
+    fn d<'a>(index: usize, path: &'a str, full: bool, fresh: bool) -> Delivery<'a> {
+        Delivery {
+            index,
+            path: Path::new(path),
+            full,
+            fresh,
+            real: true,
+        }
+    }
+
+    /// An EXIF thumbnail or a failed decode's placeholder.
+    fn not_real<'a>(index: usize, path: &'a str, full: bool, fresh: bool) -> Delivery<'a> {
+        Delivery {
+            real: false,
+            ..d(index, path, full, fresh)
+        }
+    }
+
+    fn now<'a>(index: usize, path: &'a str, zoomed: bool, showing_full: bool) -> Shown<'a> {
+        Shown {
+            index,
+            path: Path::new(path),
+            zoomed,
+            showing_full,
+        }
+    }
+
+    #[test]
+    fn full_paints_for_current_path_even_if_generation_old() {
+        // fresh = false models a preload from an older generation.
+        assert!(should_paint(
+            &d(5, "5.jpg", true, false),
+            &now(5, "5.jpg", true, false)
+        ));
+    }
+
+    #[test]
+    fn full_never_paints_when_not_zoomed_or_other_index_or_path() {
+        let n = now(5, "5.jpg", true, false);
+        assert!(!should_paint(
+            &d(5, "5.jpg", true, true),
+            &now(5, "5.jpg", false, false)
+        ));
+        assert!(!should_paint(&d(6, "5.jpg", true, true), &n));
+        assert!(!should_paint(&d(5, "5.raf", true, true), &n));
+    }
+
+    #[test]
+    fn fit_paints_when_fresh_unless_full_already_shown() {
+        assert!(should_paint(
+            &d(5, "5.jpg", false, true),
+            &now(5, "5.jpg", false, false)
+        ));
+        assert!(should_paint(
+            &d(5, "5.jpg", false, true),
+            &now(5, "5.jpg", true, false)
+        ));
+        assert!(!should_paint(
+            &d(5, "5.jpg", false, true),
+            &now(5, "5.jpg", true, true)
+        ));
+        // showing_full while not zoomed is stale state; Fit still paints.
+        assert!(should_paint(
+            &d(5, "5.jpg", false, true),
+            &now(5, "5.jpg", false, true)
+        ));
+    }
+
+    #[test]
+    fn duplicate_full_does_not_repaint() {
+        // The R5 duplicate request (flipping onto an in-flight preload): its
+        // second result is the frame already up — no second ~180 MB marshal.
+        for fresh in [false, true] {
+            assert!(!should_paint(
+                &d(5, "5.jpg", true, fresh),
+                &now(5, "5.jpg", true, true)
+            ));
+        }
+    }
+
+    #[test]
+    fn failed_full_never_paints_or_caches() {
+        // A failed full decode's placeholder must not cover a good fit, nor
+        // be cached (it would be served forever, never retried).
+        let failed = not_real(5, "5.jpg", true, true);
+        assert!(!should_paint(&failed, &now(5, "5.jpg", true, false)));
+        assert!(!cache_full(&failed, &[5, 6]));
+    }
+
+    #[test]
+    fn cache_full_keeps_real_frames_in_the_keep_set_only() {
+        assert!(cache_full(&d(5, "5.jpg", true, false), &[5, 6]));
+        assert!(cache_full(&d(6, "6.jpg", true, true), &[5, 6]));
+        // R8: a late full decode outside the keep-set is dropped.
+        assert!(!cache_full(&d(7, "7.jpg", true, true), &[5, 6]));
+        // Fit results go to the LRU, never here.
+        assert!(!cache_full(&d(5, "5.jpg", false, true), &[5, 6]));
+    }
+
+    #[test]
+    fn stale_fit_of_the_shown_shot_paints() {
+        // The shown shot's own real fit decode that landed stale (e.g. the
+        // prefetch job whose EXIF thumbnail is what the LRU served as the
+        // interim): paint it over the ~160 px mush. I2-safe: it is this
+        // shot's file and never replaces a full frame.
+        assert!(should_paint(
+            &d(5, "5.jpg", false, false),
+            &now(5, "5.jpg", true, false)
+        ));
+        assert!(should_paint(
+            &d(5, "5.jpg", false, false),
+            &now(5, "5.jpg", false, false)
+        ));
+    }
+
+    #[test]
+    fn stale_fit_never_paints_another_shot_a_thumbnail_or_over_full() {
+        let zoomed = now(5, "5.jpg", true, false);
+        // I2: another shot, or another file of this shot (RAW toggle).
+        assert!(!should_paint(&d(4, "4.jpg", false, false), &zoomed));
+        assert!(!should_paint(&d(5, "5.raf", false, false), &zoomed));
+        // A stale thumbnail or placeholder is never better than what is up.
+        assert!(!should_paint(&not_real(5, "5.jpg", false, false), &zoomed));
+        assert!(!should_paint(
+            &not_real(5, "5.jpg", false, false),
+            &now(5, "5.jpg", false, false)
+        ));
+        // Never over the full frame.
+        assert!(!should_paint(
+            &d(5, "5.jpg", false, false),
+            &now(5, "5.jpg", true, true)
+        ));
+    }
+
+    #[test]
+    fn minimap_only_ever_shows_a_fit_of_this_shot() {
+        for (same, painted) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(minimap_paint(true, same, painted), MiniMapPaint::Fit);
+        }
+        // No fit cached: this shot already up keeps its own (fit or empty)
+        // thumbnail; anything else is another shot's, so it is cleared —
+        // never replaced by the full-res frame.
+        assert_eq!(minimap_paint(false, true, true), MiniMapPaint::Keep);
+        assert_eq!(minimap_paint(false, true, false), MiniMapPaint::Clear);
+        assert_eq!(minimap_paint(false, false, true), MiniMapPaint::Clear);
+        assert_eq!(minimap_paint(false, false, false), MiniMapPaint::Clear);
     }
 }
 
