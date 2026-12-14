@@ -463,7 +463,7 @@ mod marshal_tests {
     fn placeholder_image_is_distinct_and_valid() {
         let p = placeholder_image();
         assert_eq!(p.rgba.len(), (p.w as usize) * (p.h as usize) * 4);
-        for px in p.rgba.chunks_exact(4) {
+        for px in p.rgba.as_chunks::<4>().0 {
             assert_eq!(px[3], 255, "placeholder must be fully opaque");
         }
         assert!(

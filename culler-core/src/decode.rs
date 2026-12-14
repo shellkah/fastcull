@@ -402,7 +402,7 @@ mod tests {
         assert_eq!((img.w, img.h), (64, 48));
         assert_eq!(img.rgba.len(), 64 * 48 * 4);
         assert!(
-            img.rgba.chunks_exact(4).all(|p| p[3] == 255),
+            img.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
             "alpha must be opaque 255"
         );
     }
@@ -416,14 +416,14 @@ mod tests {
         assert_eq!((half.w, half.h), (32, 24));
         assert_eq!(half.rgba.len(), 32 * 24 * 4);
         assert!(
-            half.rgba.chunks_exact(4).all(|p| p[3] == 255),
+            half.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
             "1/2 scaled decode must write every pixel (alpha 255 across the zero-initialized buffer)"
         );
 
         let quarter = decode(&path, TargetSize::Scaled(4)).expect("scaled 1/4");
         assert_eq!((quarter.w, quarter.h), (16, 12));
         assert!(
-            quarter.rgba.chunks_exact(4).all(|p| p[3] == 255),
+            quarter.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
             "1/4 scaled decode must write every pixel (alpha 255 across the zero-initialized buffer)"
         );
 
@@ -480,7 +480,7 @@ mod tests {
             );
             assert_eq!(img.rgba.len(), ew as usize * eh as usize * 4);
             assert!(
-                img.rgba.chunks_exact(4).all(|p| p[3] == 255),
+                img.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
                 "1/{denom} scaled decode must fill the whole ceil-sized buffer \
                  (proves tjDecompress2 actually selected 1/{denom}, not a coarser factor)"
             );
@@ -542,7 +542,7 @@ mod tests {
         assert_eq!((img.w, img.h), (32, 24));
         assert_eq!(img.rgba.len(), 32 * 24 * 4);
         assert!(
-            img.rgba.chunks_exact(4).all(|p| p[3] == 255),
+            img.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
             "alpha must be opaque 255 across the full resized buffer"
         );
     }
@@ -1069,7 +1069,7 @@ mod tests {
 
         let full = decode(&path, TargetSize::Full).expect("decode RAF Full");
         assert_eq!((full.w, full.h), (64, 48));
-        assert!(full.rgba.chunks_exact(4).all(|p| p[3] == 255));
+        assert!(full.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
 
         let fit = decode(&path, TargetSize::Fit(32, 32)).expect("decode RAF Fit");
         assert_eq!((fit.w, fit.h), (32, 24));
