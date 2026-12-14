@@ -154,14 +154,14 @@ summary, ready for the next shoot.
 | `→` / `Space` | Next shot | `1` | Keep |
 | `←` / `Backspace` | Previous shot | `2` | Pick |
 | `Tab` | Next unvisited | `3` | Best |
-| `Z` | Zoom in / out (level + spot persist) | `X` | Reject |
+| `Z` | Toggle zoom (level + spot persist) | `X` | Reject |
 | `R` | Toggle RAW / JPEG preview | `` ` `` / `0` | Rest (clear tier) |
 | `F` | Cycle filter | `U` | Undo last decision |
 | `Return` | Toggle loupe focus | `T` | Add tags |
 | `F11` | Fullscreen | `A` | **Apply** |
 | `+` / `-` | Zoom in / out (steps; stops at 100%) | `Ctrl`+`S` | Force-save session |
 | Arrows (zoomed) | Pan; `Shift` = half screen, `Ctrl`/`⌘` = edge | `?` | Key sheet / help |
-| `Esc` | Leave zoom | | |
+| `Esc` | Leave zoom | `Esc` (in an overlay) | Close key sheet / Apply dialog / tag entry |
 
 ### Destination layout
 
