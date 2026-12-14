@@ -100,6 +100,12 @@ export component AppWindow inherits Window {
     in-out property <bool> apply-open: false;
     in-out property <string> dest-path;
     in property <string> dest-error;
+    // Green helper line under the dest field — what will happen to the typed
+    // path (created / merged into). Set from `applyflow::refresh_dest_state`
+    // alongside `dest-error`; an error always wins (applydialog.slint hides
+    // the hint whenever `dest-error` is non-empty), and both can be empty
+    // (nothing typed yet).
+    in property <string> dest-hint;
     in property <bool> preview-ready;
     in property <ApplyPreviewUi> preview;
     // Set from Rust (`applyflow::wire_apply_dialog`'s dest-changed handler)
@@ -113,7 +119,13 @@ export component AppWindow inherits Window {
     in-out property <bool> apply-running;
     in property <string> apply-progress;
     callback dest-changed(string);
-    callback apply-refresh();
+    // Fired by `A` (main.rs `Action::OpenApply`). Rust prefills the default
+    // destination, validates it and opens the dialog — so the prefill and the
+    // dialog's other entry points share one code path in `applyflow`.
+    callback open-apply-dialog();
+    // `Choose…` in the 2b dialog — opens the same native folder picker the 2a
+    // startup screen uses (`applyflow`), then revalidates the picked path.
+    callback apply-choose-dest();
     callback apply-confirmed();
     callback apply-cancelled();
     // Invoked from the worker's completion hop (`upgrade_in_event_loop`); its
@@ -248,6 +260,7 @@ export component AppWindow inherits Window {
         if root.apply-open: ApplyDialog {
             dest <=> root.dest-path;
             dest-error: root.dest-error;
+            dest-hint: root.dest-hint;
             preview-ready: root.preview-ready;
             preview: root.preview;
             resume-mode: root.resume-mode;
@@ -255,7 +268,7 @@ export component AppWindow inherits Window {
             apply-running: root.apply-running;
             apply-progress: root.apply-progress;
             dest-changed(d) => { root.dest-changed(d); }
-            refresh() => { root.apply-refresh(); }
+            choose-dest() => { root.apply-choose-dest(); }
             confirmed() => { root.apply-confirmed(); }
             cancelled() => { root.apply-cancelled(); }
         }

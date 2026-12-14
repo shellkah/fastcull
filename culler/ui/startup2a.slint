@@ -37,6 +37,12 @@ export component StartupWindow inherits Window {
     // Optional scan/open failure surfaced from Rust (e.g. the chosen folder
     // failed to load) — rendered as a red line under the dropzone.
     in property <string> error;
+
+    // Post-apply summary (spec: return to 2a after a successful apply). Green
+    // normally, amber when the apply carried an I3 warning — the culling
+    // window that used to show that text is hidden by the time this appears.
+    in property <string> notice;
+    in property <bool> notice-warn;
     callback open-folder();
 
     // Full-window backdrop: the shared startup gradient (DESIGN §2.2/§5),
@@ -61,16 +67,44 @@ export component StartupWindow inherits Window {
             // above the wordmark; the column stays vertically centered so the
             // whole lockup shifts up symmetrically rather than the wordmark
             // dropping.
-            height: root.error != "" ? 386px : 350px;
+            // Grows for the notice pill and/or the error line. Deriving the
+            // pill's height from its text's `preferred-height` is safe here
+            // (unlike the width direction this file's header warns about):
+            // the text's width comes from the column's LITERAL 520px, so
+            // nothing loops back. A real loop would fail the Slint build.
+            height: 350px
+                + (root.error != "" ? 36px : 0px)
+                + (root.notice != "" ? notice-box.height + 20px : 0px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             background: transparent;
+
+            notice-box := Rectangle {
+                y: 0px;
+                width: parent.width;
+                height: root.notice == "" ? 0px : notice-text.preferred-height + 20px;
+                visible: root.notice != "";
+                background: Theme.panel-toast;
+                border-radius: Theme.r-lg;
+                border-width: 1px;
+                border-color: root.notice-warn ? Theme.accent-warn : Theme.accent-confirm;
+                notice-text := Text {
+                    x: 12px;
+                    y: 10px;
+                    width: parent.width - 24px;
+                    text: root.notice;
+                    font-family: Theme.font-mono;
+                    font-size: 12px;
+                    color: root.notice-warn ? Theme.accent-warn : Theme.accent-confirm;
+                    wrap: word-wrap;
+                }
+            }
 
             // 3a "Keycap" brand mark (culler/ui/logo-3a.svg) — a vertical
             // lockup: mark on top, wordmark, then tagline. `contain` keeps the
             // square SVG crisp inside the 84px box.
             logo := Image {
-                y: 0px;
+                y: root.notice == "" ? 0px : notice-box.height + 20px;
                 width: 84px;
                 height: 84px;
                 x: (parent.width - self.width) / 2;

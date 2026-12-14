@@ -66,6 +66,19 @@ missing):
 sudo apt install libturbojpeg0 libfontconfig1
 ```
 
+#### Add to the application launcher (optional)
+
+The tarball bundles an installer that copies the binary onto your `PATH`,
+installs the icon, and registers a launcher entry — no root required:
+
+```sh
+cd fastcull-vX.Y.Z-x86_64-linux
+./install.sh                       # per-user → ~/.local
+```
+
+Prefer a system-wide install? `sudo PREFIX=/usr/local ./install.sh`. Undo either
+with `./uninstall.sh` (pass the same `PREFIX` you installed with).
+
 ### macOS
 
 Download `fastcull-vX.Y.Z-macos.dmg` from the
@@ -96,6 +109,12 @@ sudo apt install -y pkg-config libturbojpeg0-dev libfontconfig1-dev \
 cargo build --release          # binary at target/release/fastcull
 ```
 
+Register it in your desktop launcher (binary + icon + menu entry):
+
+```sh
+culler/linux/install.sh        # per-user → ~/.local; sudo PREFIX=/usr/local for system-wide
+```
+
 **macOS** — Xcode Command Line Tools + Homebrew's libjpeg-turbo (no fontconfig;
 Skia uses CoreText):
 
@@ -118,9 +137,15 @@ fastcull /path/to/shoot   # open a folder directly
 fastcull                  # no arg → startup screen, pick a folder interactively
 ```
 
-The source folder is scanned **flat** (non-recursive). Work through the shots,
-then press **`A`** to Apply — files are *moved* into per-tier bucket folders
-under a destination you choose, with tags + rating written as XMP sidecars.
+The source folder is scanned **flat** (non-recursive). A folder with no shots
+(and no interrupted apply to recover) is refused with `no photos found in
+<path>` rather than opening an empty window — the first form above exits with
+that message, the startup screen shows it and stays open. Work through
+the shots, then press **`A`** to Apply — files are *moved* into per-tier bucket
+folders under a destination you choose (prefilled with `<source>/sorted`;
+**Choose…** opens a folder picker), with tags + rating written as XMP
+sidecars. When the move finishes the app returns to the startup screen with a
+summary, ready for the next shoot.
 
 ### Keys
 
@@ -160,7 +185,7 @@ Macs and Windows are not supported.
 ## Development
 
 ```sh
-cargo test --workspace        # 292 tests
+cargo test --workspace        # 299 tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```

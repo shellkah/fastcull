@@ -12,7 +12,10 @@
 //! `find_crashed_apply` / `journal_report` already live in `startup` (Task 11).
 
 use crate::AppWindow;
-use crate::startup::{dest_is_source_root, find_crashed_apply, journal_counts, journal_report};
+use crate::startup::{
+    DestStatus, default_dest, dest_is_source_root, dest_status, find_crashed_apply, journal_counts,
+    journal_report,
+};
 use culler_core::apply::{ApplyError, ApplyReport, apply, resume};
 use culler_core::fsops::{FsOps, RealFs};
 use culler_core::model::{JOURNAL_FILE, SESSION_FILE, Session};
@@ -190,8 +193,24 @@ fn probe_cross_fs(fs: &RealFs, source: &Path, dest: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Gather + plan + preview in one step (used by the dialog's "Compute
-/// preview"). C3 fix: pre-verifies shot existence first (plan.rs's doc
+/// Nearest existing DIRECTORY at or above `p` — where the `Choose…` picker
+/// opens for a destination that may not exist yet. Deliberately not merged
+/// with `probe_cross_fs`'s similar walk above: that one wants any existing
+/// ancestor (including a file) to hand `free_space`, this one must hand the
+/// picker a directory.
+fn existing_ancestor(p: &Path) -> Option<PathBuf> {
+    let mut probe = p;
+    loop {
+        if probe.is_dir() {
+            return Some(probe.to_path_buf());
+        }
+        probe = probe.parent()?;
+    }
+}
+
+/// Gather + plan + preview in one step (used by the dialog's automatic
+/// preview: on open, after a `Choose…` pick, and after the typing debounce).
+/// C3 fix: pre-verifies shot existence first (plan.rs's doc
 /// contract / spec §10) — a shot whose files vanished from disk since scan
 /// is dropped before `gather`/`plan` ever see it, and its stem is counted in
 /// the preview's `stale`.
@@ -446,6 +465,68 @@ fn to_ui_preview(p: &ApplyPreview) -> crate::ApplyPreviewUi {
     }
 }
 
+/// True when a preview is worth computing for this destination state. A
+/// refused destination (source root, or a path that is not a folder) must not
+/// show bucket counts it can never deliver; a resume-mode destination still
+/// previews, because confirming there heals the journal and then applies.
+fn preview_allowed(status: &DestStatus) -> bool {
+    !matches!(
+        status,
+        DestStatus::Empty | DestStatus::SourceRoot | DestStatus::NotADirectory
+    )
+}
+
+/// Compute the plan preview for the dialog's current destination and push it
+/// onto the UI. Callers gate on `preview_allowed` first — the debounced
+/// caller re-checks at fire time, not only when it schedules.
+fn refresh_preview(app: &AppWindow, session: &Session, buckets: &[String; 5]) {
+    let dest = PathBuf::from(app.get_dest_path().to_string());
+    let (_planned, preview) = compute_preview(session, &dest, buckets);
+    app.set_preview(to_ui_preview(&preview));
+    app.set_preview_ready(true);
+}
+
+/// Validate `dest` and push the resulting error/hint + resume flag onto the
+/// dialog, returning the classification for the caller. THE one validation
+/// path: typed edit, `Choose…` pick and dialog-open all call this, so the §10
+/// source-root refusal and the crashed-journal probe can never drift between
+/// them. Always clears `preview-ready` — a dest that just changed has no valid
+/// preview until one is recomputed.
+fn refresh_dest_state(app: &AppWindow, source: &Path, dest: &Path) -> DestStatus {
+    app.set_preview_ready(false);
+    let status = dest_status(source, dest);
+    let (error, hint) = match &status {
+        DestStatus::Empty => (String::new(), String::new()),
+        DestStatus::SourceRoot => (
+            "Destination cannot be the source folder itself (a subfolder is fine).".to_string(),
+            String::new(),
+        ),
+        DestStatus::NotADirectory => (
+            "That path already exists and is not a folder.".to_string(),
+            String::new(),
+        ),
+        DestStatus::ResumeJournal(journal) => {
+            let report = journal_report(journal).unwrap_or_default();
+            (
+                format!("{report}\nConfirm to RESUME this interrupted apply."),
+                String::new(),
+            )
+        }
+        DestStatus::Existing => (
+            String::new(),
+            "existing folder — contents merged, collisions auto-suffixed".to_string(),
+        ),
+        DestStatus::Fresh => (
+            String::new(),
+            "will be created · a subfolder of the source is fine".to_string(),
+        ),
+    };
+    app.set_dest_error(error.into());
+    app.set_dest_hint(hint.into());
+    app.set_resume_mode(matches!(status, DestStatus::ResumeJournal(_)));
+    status
+}
+
 /// Wire the Apply dialog callbacks: dest validation + crash-journal probe,
 /// preview, confirm (worker-thread apply-or-resume with breadcrumb + journal
 /// polling), completion sink, cancel.
@@ -454,6 +535,10 @@ pub fn wire_apply_dialog(
     session: Rc<RefCell<Session>>,
     buckets: [String; 5],
     applied: std::rc::Rc<std::cell::Cell<bool>>,
+    // Called once a successful apply has retired this session: `(notice, warn)`
+    // for the 2a landing. The shell owns what happens next (window swap); this
+    // module only reports the outcome.
+    on_applied: Rc<dyn Fn(String, bool)>,
 ) {
     // Feed the real resolved bucket names to the per-bucket table (index
     // order [rejected, rest, keep, picks, bests]) — the CLI may override
@@ -463,56 +548,123 @@ pub fn wire_apply_dialog(
         app.set_bucket_names(Rc::new(slint::VecModel::from(names)).into());
     }
 
-    // Destination typed: guard dest==source root, probe for a crashed journal.
+    // 350 ms debounce for typed edits: `compute_preview` stats every file of
+    // every shot, so it must not run per keystroke. `Timer::start` on a
+    // running timer restarts it. Held in an `Rc` so every closure that
+    // (re)starts it shares the one timer.
+    let preview_debounce = Rc::new(slint::Timer::default());
+
+    // Destination typed: validate through the one shared path below.
     {
         let session = session.clone();
+        let buckets = buckets.clone();
+        let preview_debounce = preview_debounce.clone();
         let app_w = app.as_weak();
         app.on_dest_changed(move |dest_str| {
             let Some(app) = app_w.upgrade() else { return };
-            let dest = PathBuf::from(dest_str.to_string());
             let source = session.borrow().source_dir.clone();
-            app.set_preview_ready(false);
-            if dest.as_os_str().is_empty() {
-                app.set_dest_error("".into());
-                app.set_resume_mode(false);
+            let status = refresh_dest_state(&app, &source, &PathBuf::from(dest_str.to_string()));
+            if !preview_allowed(&status) {
+                // Cancel a compute still pending from an earlier keystroke —
+                // the field is red now, so its result could only contradict
+                // what the user is looking at.
+                preview_debounce.stop();
                 return;
             }
-            if dest_is_source_root(&source, &dest) {
-                app.set_dest_error(
-                    "Destination cannot be the source folder itself (a subfolder is fine).".into(),
-                );
-                app.set_resume_mode(false);
-                return;
-            }
-            if let Some(j) = find_crashed_apply(&dest) {
-                let report = journal_report(&j).unwrap_or_default();
-                app.set_dest_error(
-                    format!("{report}\nConfirm to RESUME this interrupted apply.").into(),
-                );
-                app.set_resume_mode(true);
-            } else {
-                app.set_dest_error("".into());
-                app.set_resume_mode(false);
-            }
+            let app_w = app_w.clone();
+            let session = session.clone();
+            let buckets = buckets.clone();
+            preview_debounce.start(
+                slint::TimerMode::SingleShot,
+                std::time::Duration::from_millis(350),
+                move || {
+                    let Some(app) = app_w.upgrade() else { return };
+                    let s = session.borrow();
+                    // Re-validate AT FIRE TIME, not only when this was
+                    // scheduled: during the 350 ms window the destination can
+                    // have been refused, or replaced by the `Choose…` picker
+                    // (whose handler does not own this timer). Without this
+                    // check the fired compute would re-enable `preview-ready`
+                    // — and with it the "Move shots" button — for a dest the
+                    // gate just refused.
+                    let dest = PathBuf::from(app.get_dest_path().to_string());
+                    if preview_allowed(&dest_status(&s.source_dir, &dest)) {
+                        refresh_preview(&app, &s, &buckets);
+                    }
+                },
+            );
         });
     }
 
-    // Compute preview.
+    // `A` pressed: prefill the default destination (only when the field is
+    // empty, so a hand-edited path survives a cancel/reopen), validate it, and
+    // open the dialog.
     {
         let session = session.clone();
         let buckets = buckets.clone();
         let app_w = app.as_weak();
-        app.on_apply_refresh(move || {
+        app.on_open_apply_dialog(move || {
             let Some(app) = app_w.upgrade() else { return };
-            let dest = PathBuf::from(app.get_dest_path().to_string());
             let source = session.borrow().source_dir.clone();
-            if dest.as_os_str().is_empty() || dest_is_source_root(&source, &dest) {
-                app.set_preview_ready(false);
-                return;
+            if app.get_dest_path().is_empty() {
+                let d = default_dest(&source).to_string_lossy().into_owned();
+                app.set_dest_path(d.into());
             }
-            let (_planned, preview) = compute_preview(&session.borrow(), &dest, &buckets);
-            app.set_preview(to_ui_preview(&preview));
-            app.set_preview_ready(true);
+            let dest = PathBuf::from(app.get_dest_path().to_string());
+            // Cheap (a few `exists()`/`is_dir()` calls) — computed synchronously
+            // so the hint/refusal still land instantly, with the dialog's first paint.
+            let status = refresh_dest_state(&app, &source, &dest);
+            app.set_apply_open(true);
+            if preview_allowed(&status) {
+                // Defer the preview one event-loop turn: `refresh_preview` ->
+                // `compute_preview` runs `metadata()` for every file of every
+                // shot (4,000+ calls on a 2,000-shot shoot) plus a free-space
+                // probe. Doing that synchronously, before `set_apply_open`,
+                // froze the app between the `A` keypress and the dialog's
+                // first paint — the metadata walk must not block it. Its own
+                // clones: this closure must not hold the `session` borrow
+                // above across the scheduling call.
+                let app_w = app_w.clone();
+                let session = session.clone();
+                let buckets = buckets.clone();
+                slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                    let Some(app) = app_w.upgrade() else { return };
+                    refresh_preview(&app, &session.borrow(), &buckets);
+                });
+            }
+        });
+    }
+
+    // `Choose…`: the same native folder picker the 2a startup screen uses
+    // (rfd — xdg-desktop-portal on Linux, AppKit on macOS). Blocking on the UI
+    // thread, exactly like the startup one.
+    {
+        let session = session.clone();
+        let buckets = buckets.clone();
+        let app_w = app.as_weak();
+        app.on_apply_choose_dest(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            let source = session.borrow().source_dir.clone();
+            let current = PathBuf::from(app.get_dest_path().to_string());
+            // Open where the user already is: the typed dest, or the nearest
+            // existing folder above it (the prefilled default does not exist
+            // yet), falling back to the source folder.
+            let start = existing_ancestor(&current).unwrap_or_else(|| source.clone());
+            // set_parent: without a parent window id the portal has nothing to
+            // be transient-for, and the WM is free to leave the picker stacked
+            // behind us (ff9a0ea).
+            let picked = rfd::FileDialog::new()
+                .set_parent(&app.window().window_handle())
+                .set_directory(&start)
+                .pick_folder();
+            // Cancelled -> leave the field exactly as it was.
+            if let Some(path) = picked {
+                app.set_dest_path(path.to_string_lossy().into_owned().into());
+                let status = refresh_dest_state(&app, &source, &path);
+                if preview_allowed(&status) {
+                    refresh_preview(&app, &session.borrow(), &buckets);
+                }
+            }
         });
     }
 
@@ -524,12 +676,13 @@ pub fn wire_apply_dialog(
         let session = session.clone();
         let progress_timer = progress_timer.clone();
         let applied = applied.clone();
+        let on_applied = on_applied.clone();
         let app_w = app.as_weak();
         app.on_apply_finished(move |ok, msg| {
             let Some(app) = app_w.upgrade() else { return };
             progress_timer.borrow_mut().take(); // dropping the Timer stops the polling
             app.set_apply_running(false);
-            app.set_dest_error(msg);
+            app.set_dest_error(msg.clone());
             if ok {
                 // Mirror the on-disk clear in the live session.
                 session.borrow_mut().pending_apply = None;
@@ -541,12 +694,12 @@ pub fn wire_apply_dialog(
                 // let main's autosave timer / exit-flush resurrect the
                 // retired source .fastcull.json.
                 applied.set(true);
-                // Toast (Task 9b, DESIGN §4 2g): shortened per the task brief
-                // rather than echoing the full "Applied: N shots, ..." message.
-                // tier-keep (code 1) is the closest available "confirm" dot —
-                // Toast only supports a leading dot, not 2g's per-message
-                // border tinting (kept out to stay a single reusable pill).
-                app.invoke_show_toast("✓ apply complete".into(), 1);
+                // Hand the shell the summary; it swaps back to the 2a landing.
+                // No toast on this path — the window that would render it is
+                // about to be hidden, and the landing notice says more.
+                let dest = PathBuf::from(app.get_dest_path().to_string());
+                let (notice, warn) = landing_notice(msg.as_ref(), &dest);
+                on_applied(notice, warn);
             }
         });
     }
@@ -688,19 +841,77 @@ pub fn crash_success_message(report: &ApplyReport, warning: &Option<String>) -> 
     }
 }
 
+/// Format the 2a landing notice for a completed apply or resume, returning
+/// `(text, warn)`.
+///
+/// `summary` is the worker's already-formatted success message — "Applied: N
+/// shots, …" from `wire_apply_dialog`'s success branch or "Recovered: …" from
+/// `crash_success_message` — so the counts are worded in exactly one place.
+/// Both producers append an optional I3 relocation warning as a
+/// `"\n\nWarning: …"` tail; it is split off here so the destination line can
+/// sit directly under the counts and the warning stays last, and it sets the
+/// amber flag.
+pub fn landing_notice(summary: &str, dest: &Path) -> (String, bool) {
+    match summary.split_once("\n\nWarning:") {
+        Some((counts, warning)) => (
+            format!(
+                "✓ {}\n→ {}\n\nWarning:{}",
+                counts.trim_end(),
+                dest.display(),
+                warning
+            ),
+            true,
+        ),
+        None => (
+            format!("✓ {}\n→ {}", summary.trim_end(), dest.display()),
+            false,
+        ),
+    }
+}
+
+/// What `wire_crash_recovery`'s completion sink must do with a finished resume
+/// — extracted from the closure so the three-way routing is unit-testable
+/// without a Slint event loop, the convention `crash_success_message` and
+/// `modal_owns_input` already set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashOutcome {
+    /// The resume failed: keep the 2d panel open, showing the report.
+    ShowFailure,
+    /// OUR OWN interrupted apply finished (breadcrumb channel): the source is
+    /// empty now, so the session ends on the 2a landing.
+    EndSession,
+    /// Someone else's apply finished (source-dir probe: the source was itself
+    /// a prior run's destination). The current session is untouched — keep
+    /// culling it.
+    ResumeCulling,
+}
+
+pub fn crash_outcome(ok: bool, from_breadcrumb: bool) -> CrashOutcome {
+    match (ok, from_breadcrumb) {
+        (false, _) => CrashOutcome::ShowFailure,
+        (true, true) => CrashOutcome::EndSession,
+        (true, false) => CrashOutcome::ResumeCulling,
+    }
+}
+
 /// Wire the 2d crash-recovery startup screen (Task A3, DESIGN.md §4 2d):
 /// show-report / resume / completion. Resume reuses `resume_on_worker` (A2)
 /// — the SAME shared executor the Apply dialog's resume arm calls — so the
 /// healing logic exists exactly once; this function only adds the 200ms
 /// journal-count poll (a thin progress reader) and the completion routing
-/// specific to the startup screen (drop into culling vs. stay open on
-/// failure, breadcrumb-clear + `applied` guard only when the crash was OUR
-/// OWN apply).
+/// specific to the startup screen, via `crash_outcome`: OUR OWN apply just
+/// emptied this source, so resuming it ends the session on the 2a landing
+/// (Task 6) exactly like a dialog apply; someone else's apply (source-dir
+/// probe) leaves the current session untouched and drops back into culling;
+/// a failure leaves the panel open with its report.
 pub fn wire_crash_recovery(
     app: &AppWindow,
     session: Rc<RefCell<Session>>,
     applied: Rc<Cell<bool>>,
     crash: crate::startup::CrashInfo,
+    // Same sink `wire_apply_dialog` gets: a recovered apply of OUR OWN shoot
+    // ends the session exactly like a dialog apply does.
+    on_applied: Rc<dyn Fn(String, bool)>,
 ) {
     // Show report: render `journal_report` on demand (empty until clicked).
     {
@@ -729,32 +940,37 @@ pub fn wire_crash_recovery(
         let applied = applied.clone();
         let poll_timer = poll_timer.clone();
         let crash = crash.clone();
+        let on_applied = on_applied.clone();
         let app_w = app.as_weak();
         app.on_crash_finished(move |ok, msg| {
             let Some(app) = app_w.upgrade() else { return };
             poll_timer.borrow_mut().take(); // dropping the Timer stops the polling
             app.set_crash_resuming(false);
-            if ok {
-                app.set_crash_open(false); // drop into culling
-                if crash.from_breadcrumb {
+            match crash_outcome(ok, crash.from_breadcrumb) {
+                CrashOutcome::ShowFailure => {
+                    // Keep the panel open so the user sees why it failed and can
+                    // retry (Resume apply again) or quit.
+                    app.set_crash_report(msg);
+                    app.set_crash_report_open(true);
+                }
+                CrashOutcome::EndSession => {
+                    app.set_crash_open(false);
                     // This shoot's own apply just completed: mirror the
                     // on-disk breadcrumb clear in the live session, and — I-1
                     // style — do not let main's autosave timer / exit-flush
                     // resurrect the now-retired source `.fastcull.json`; the
-                    // audit record lives in `dest`.
+                    // audit record lives in `dest`. The source is empty now, so
+                    // the culling view behind this panel would be a zombie —
+                    // end the session on the landing, like a dialog apply.
                     session.borrow_mut().pending_apply = None;
                     applied.set(true);
+                    let (notice, warn) = landing_notice(msg.as_ref(), &crash.dest);
+                    on_applied(notice, warn);
                 }
-                // NOT from_breadcrumb: a source-dir-probe crash (source was a
-                // prior run's DESTINATION) — the current session is not that
-                // apply, so `applied` stays false and the user keeps culling
-                // the source normally. Toast either way.
-                app.invoke_show_toast("✓ recovery complete".into(), 1);
-            } else {
-                // Keep the panel open so the user sees why it failed and can
-                // retry (Resume apply again) or quit.
-                app.set_crash_report(msg);
-                app.set_crash_report_open(true);
+                CrashOutcome::ResumeCulling => {
+                    app.set_crash_open(false); // drop into culling
+                    app.invoke_show_toast("✓ recovery complete".into(), 1);
+                }
             }
         });
     }
@@ -833,6 +1049,26 @@ mod applyflow_tests {
             capture: CaptureTime::default(),
             exif: None,
         }
+    }
+
+    #[test]
+    fn existing_ancestor_walks_up_to_the_first_real_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // An existing folder is its own answer.
+        assert_eq!(existing_ancestor(dir), Some(dir.to_path_buf()));
+        // The prefilled default does not exist yet — the picker must still
+        // open somewhere sensible, i.e. the source folder above it.
+        assert_eq!(
+            existing_ancestor(&dir.join("sorted")),
+            Some(dir.to_path_buf())
+        );
+        assert_eq!(
+            existing_ancestor(&dir.join("sorted/02_keep/deeper")),
+            Some(dir.to_path_buf())
+        );
+        // An empty path has no ancestor at all; the caller falls back.
+        assert_eq!(existing_ancestor(std::path::Path::new("")), None);
     }
 
     #[test]
@@ -1607,6 +1843,66 @@ mod applyflow_tests {
             warning.contains("audit") || warning.contains("safe"),
             "warning must explain the photos are safe / name the audit copy: {warning}"
         );
+    }
+
+    #[test]
+    fn preview_is_computed_only_for_destinations_that_could_receive_a_move() {
+        // `DestStatus` is already in scope through the module's `use super::*`.
+        // Refused destinations must not show bucket counts they can never
+        // deliver — the confirm button is gated on `preview-ready`.
+        assert!(!preview_allowed(&DestStatus::Empty));
+        assert!(!preview_allowed(&DestStatus::SourceRoot));
+        assert!(!preview_allowed(&DestStatus::NotADirectory));
+        // Fresh and existing both apply normally.
+        assert!(preview_allowed(&DestStatus::Fresh));
+        assert!(preview_allowed(&DestStatus::Existing));
+        // Resume mode still previews: confirm heals the journal, then applies.
+        assert!(preview_allowed(&DestStatus::ResumeJournal(
+            std::path::PathBuf::from("/tmp/.fastcull-apply.json")
+        )));
+    }
+
+    #[test]
+    fn crash_outcome_routes_failure_our_own_apply_and_someone_elses() {
+        assert_eq!(crash_outcome(false, true), CrashOutcome::ShowFailure);
+        assert_eq!(crash_outcome(false, false), CrashOutcome::ShowFailure);
+        // Breadcrumb == this session's OWN apply: the source it was culling is
+        // empty now, so the session is over and the landing takes over.
+        assert_eq!(crash_outcome(true, true), CrashOutcome::EndSession);
+        // Source-dir probe == the source was a prior run's destination; that
+        // apply is not ours, so culling continues.
+        assert_eq!(crash_outcome(true, false), CrashOutcome::ResumeCulling);
+    }
+
+    #[test]
+    fn landing_notice_puts_the_destination_under_the_counts_and_flags_warnings() {
+        let dest = std::path::Path::new("/home/y/shoot/sorted");
+
+        let (text, warn) = landing_notice(
+            "Applied: 218 shots, 431 files moved, 218 sidecars written.",
+            dest,
+        );
+        assert_eq!(
+            text,
+            "✓ Applied: 218 shots, 431 files moved, 218 sidecars written.\n→ /home/y/shoot/sorted"
+        );
+        assert!(!warn);
+
+        // The I3 warning tail must survive: the window that renders it today is
+        // about to be hidden, so the landing is the only place it can be seen.
+        let report = ApplyReport {
+            moved_shots: 3,
+            moved_files: 5,
+            sidecars_written: 3,
+            stopped_at: None,
+        };
+        let summary = crash_success_message(&report, &Some("audit copy failed".to_string()));
+        let (text, warn) = landing_notice(&summary, dest);
+        assert!(warn);
+        assert!(text.starts_with(
+            "✓ Recovered: 3 shots, 5 files moved, 3 sidecars written.\n→ /home/y/shoot/sorted"
+        ));
+        assert!(text.ends_with("Warning: audit copy failed"));
     }
 }
 

@@ -48,6 +48,11 @@ jobs:
           cp target/release/fastcull "$STAGE/"
           strip "$STAGE/fastcull"
           cp README.md LICENSE "$STAGE/"
+          # Desktop-launcher installer + its inputs (see culler/linux/install.sh).
+          cp culler/linux/install.sh culler/linux/uninstall.sh \
+             culler/linux/fastcull.desktop.in "$STAGE/"
+          cp culler/ui/logo-3a.svg "$STAGE/fastcull.svg"
+          chmod +x "$STAGE/install.sh" "$STAGE/uninstall.sh"
           tar czf "${STAGE}.tar.gz" "$STAGE"
           sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
 
@@ -152,6 +157,11 @@ jobs:
             **fontconfig** at runtime:
             ```sh
             sudo apt install libturbojpeg0 libfontconfig1
+            ```
+            Add it to your application launcher (per-user, no root; `./uninstall.sh`
+            to remove):
+            ```sh
+            cd fastcull-${{ github.ref_name }}-x86_64-linux && ./install.sh
             ```
 
             ### macOS (Apple Silicon)
