@@ -1,6 +1,6 @@
 # Loupe zoom: levels, keyboard navigation, mini-map — design
 
-**Date:** 2026-12-14 · **Status:** draft for review · **Touches:** `culler` (loupe, keymap, HUD,
+**Date:** 2026-12-14 · **Status:** implemented on `feat/loupe-zoom` · **Touches:** `culler` (loupe, keymap, HUD,
 decode glue), docs. `culler-core` only if the builder needs original image dimensions (see §6).
 
 ## 1. Why
