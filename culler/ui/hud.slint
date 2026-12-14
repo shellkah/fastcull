@@ -515,6 +515,18 @@ export component HudMiniMap inherits Rectangle {
         border-width: 1px;
         border-color: Theme.border;
 
+        // Swallow every pointer event on the panel (padding, border, % label)
+        // so none reaches the Loupe beneath: Slint counts double-clicks per
+        // window, so a click here after one on the thumbnail would leave
+        // zoom, and a drag from here would pan the photo the wrong way. The
+        // wheel too, so scrolling over the mini-map doesn't zoom. Declared
+        // before `map`, so the thumbnail's own TouchArea stays on top.
+        TouchArea {
+            scroll-event(e) => {
+                return accept;
+            }
+        }
+
         map := Rectangle {
             x: 8px;
             y: 8px;
