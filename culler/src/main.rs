@@ -168,7 +168,8 @@ fn modal_owns_input(crash_open: bool, apply_open: bool, help_open: bool) -> bool
     crash_open || apply_open || help_open
 }
 
-/// `modal_owns_input` read off the window, for the loupe's pointer handlers.
+/// `modal_owns_input` read off the window: the filmstrip, the autosave timer
+/// and the loupe's pointer handlers all check it.
 fn modal_open(app: &AppWindow) -> bool {
     modal_owns_input(
         app.get_crash_open(),
@@ -1083,9 +1084,7 @@ fn build_culling_ui(
             // Modal-isolation belt (F3/F5): the modal's TouchArea backdrop should
             // already swallow this click, but never mutate session.current/visited
             // or mark dirty if a click ever reaches here while a modal owns input.
-            if app_w.upgrade().is_some_and(|a| {
-                modal_owns_input(a.get_crash_open(), a.get_apply_open(), a.get_help_open())
-            }) {
+            if app_w.upgrade().is_some_and(|a| modal_open(&a)) {
                 return;
             }
             let (indices, _) =
@@ -1308,9 +1307,7 @@ fn build_culling_ui(
                 // path that still silently persists state while a frozen
                 // decision point is up.
                 if !applied.get()
-                    && !app_w.upgrade().is_some_and(|a| {
-                        modal_owns_input(a.get_crash_open(), a.get_apply_open(), a.get_help_open())
-                    })
+                    && !app_w.upgrade().is_some_and(|a| modal_open(&a))
                     && dirty.replace(false)
                 {
                     let _ = save(&session.borrow(), &source.join(SESSION_FILE));

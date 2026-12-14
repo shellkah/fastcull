@@ -41,6 +41,9 @@ export component AppWindow inherits Window {
     in property <float> mm-box-h;
     in property <string> zoom-label;
     in property <image> minimap-image;
+    // The loupe's size, read by Rust for the zoom geometry. Resizes reach
+    // Rust once, through the Loupe's own `viewport-changed` (it fills the
+    // stage), not through these.
     out property <length> stage-w: stage.width;
     out property <length> stage-h: stage.height;
     callback viewport-changed();
@@ -48,8 +51,6 @@ export component AppWindow inherits Window {
     callback loupe-wheel(length, length, length);
     callback loupe-double-click(length, length);
     callback minimap-pick(float, float);
-    changed stage-w => { root.viewport-changed(); }
-    changed stage-h => { root.viewport-changed(); }
     // Focus/zen mode (Enter): hide every HUD panel + the filmstrip, leaving only
     // the photo and a faint exit hint. Toggled from main.rs `Action::ToggleFocus`.
     in-out property <bool> focus-mode: false;
@@ -181,19 +182,26 @@ export component AppWindow inherits Window {
         if (!root.tag-open) { keyscope.focus(); }
     }
 
+    // Hand one key to Rust under `name`, with ctrl-or-⌘ folded into one flag
+    // (so the edge-pan and Ctrl+S chords work with ⌘ on macOS, and no
+    // platform check is needed in Rust) and shift.
+    function forward-key(name: string, event: KeyEvent) -> EventResult {
+        return root.key-pressed(name, event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? EventResult.accept : EventResult.reject;
+    }
+
     forward-focus: keyscope;
     keyscope := FocusScope {
         key-pressed(event) => {
-            if (event.text == Key.LeftArrow) { return root.key-pressed("Left", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
-            if (event.text == Key.UpArrow) { return root.key-pressed("Up", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
-            if (event.text == Key.DownArrow) { return root.key-pressed("Down", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
-            if (event.text == Key.RightArrow) { return root.key-pressed("Right", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
-            if (event.text == Key.Backspace) { return root.key-pressed("Backspace", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
-            if (event.text == Key.Tab) { return root.key-pressed("Tab", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
-            if (event.text == Key.Escape) { return root.key-pressed("Escape", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
-            if (event.text == Key.Return) { return root.key-pressed("Return", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
-            if (event.text == Key.F11) { return root.key-pressed("F11", event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject; }
-            return root.key-pressed(event.text, event.modifiers.control || event.modifiers.meta, event.modifiers.shift) ? accept : reject;
+            if (event.text == Key.LeftArrow) { return root.forward-key("Left", event); }
+            if (event.text == Key.UpArrow) { return root.forward-key("Up", event); }
+            if (event.text == Key.DownArrow) { return root.forward-key("Down", event); }
+            if (event.text == Key.RightArrow) { return root.forward-key("Right", event); }
+            if (event.text == Key.Backspace) { return root.forward-key("Backspace", event); }
+            if (event.text == Key.Tab) { return root.forward-key("Tab", event); }
+            if (event.text == Key.Escape) { return root.forward-key("Escape", event); }
+            if (event.text == Key.Return) { return root.forward-key("Return", event); }
+            if (event.text == Key.F11) { return root.forward-key("F11", event); }
+            return root.forward-key(event.text, event);
         }
         VerticalLayout {
             stage := Rectangle {
