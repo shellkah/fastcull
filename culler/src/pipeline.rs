@@ -430,8 +430,6 @@ impl Pipeline {
 /// of the fit-size LRU so a ~180 MB RGBA decode never evicts prefetched neighbors
 /// (§12). Keyed by (index, decode path) so a RAW/JPEG toggle never serves the
 /// wrong source. Oldest-inserted is evicted first.
-// Used only by tests until Task 7 wires it in; drop this allow then.
-#[allow(dead_code)]
 pub struct FullCache {
     cap: usize,
     /// Oldest first.
