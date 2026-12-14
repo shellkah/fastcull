@@ -94,6 +94,16 @@ fn clamp_view(v: View, photo: Size, vp: Size) -> View {
     }
 }
 
+/// True when `a` and `b` place the photo identically on screen, to well under
+/// a pixel (`photo` px times scale gives the on-screen distance), so float
+/// noise in the clamp never reads as a move.
+fn same_view(a: View, b: View, photo: Size) -> bool {
+    const PX: f32 = 0.01;
+    (a.scale - b.scale).abs() <= EPS * a.scale.max(b.scale)
+        && ((a.cx - b.cx) * photo.w * a.scale).abs() < PX
+        && ((a.cy - b.cy) * photo.h * a.scale).abs() < PX
+}
+
 /// Keyboard pan direction.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PanDir {
@@ -146,7 +156,8 @@ impl ZoomState {
     }
 
     /// `Z`: leave zoom, or enter it at the remembered view (first time: 2x fit
-    /// centred). Leaving keeps `remembered` as the last zoom change wrote it.
+    /// centred, at most 400%). Entering never rewrites a remembered view — this
+    /// photo's clamp of it is only what `effective` shows (spec §4 call 8).
     pub fn toggle(&mut self, photo: Size, vp: Size) {
         if self.active {
             self.active = false;
@@ -155,14 +166,29 @@ impl ZoomState {
         if !valid(photo) || !valid(vp) {
             return;
         }
-        let fit = fit_scale(photo, vp);
-        let raw = self.remembered.unwrap_or(View {
-            scale: 2.0 * fit,
-            cx: 0.5,
-            cy: 0.5,
-        });
-        self.remembered = Some(clamp_view(raw, photo, vp));
+        if self.remembered.is_none() {
+            // Capped, so a tiny photo (fit above 400%) can't seed a level
+            // above the cap for the photos after it.
+            let fit = fit_scale(photo, vp);
+            self.remembered = Some(View {
+                scale: (2.0 * fit).min(MAX_SCALE),
+                cx: 0.5,
+                cy: 0.5,
+            });
+        }
         self.active = true;
+    }
+
+    /// Record a pointer/key move from `cur` (the effective view) to `raw`.
+    /// A move that clamps back onto `cur` — an arrow at the edge, or any move
+    /// on a photo shown below its remembered level — changes nothing on
+    /// screen, so it leaves the remembered level and spot alone (spec §4
+    /// calls 5, 8, 10).
+    fn commit_move(&mut self, cur: View, raw: View, photo: Size, vp: Size) {
+        let next = clamp_view(raw, photo, vp);
+        if !same_view(next, cur, photo) {
+            self.remembered = Some(next);
+        }
     }
 
     /// Leave zoom without touching the remembered view.
@@ -214,7 +240,8 @@ impl ZoomState {
     }
 
     /// Keyboard pan. Moves the clamped view by a viewport fraction (or to the
-    /// edge) and writes it back; a no-op when not zoomed.
+    /// edge) and writes it back; a no-op when not zoomed or when the view
+    /// can't move that way.
     pub fn pan(&mut self, dir: PanDir, amount: PanAmount, photo: Size, vp: Size) {
         if !self.active {
             return;
@@ -242,7 +269,7 @@ impl ZoomState {
             let d = frac * vp_len / (photo_len * cur.scale);
             *c += if forward { d } else { -d };
         }
-        self.remembered = Some(clamp_view(raw, photo, vp));
+        self.commit_move(cur, raw, photo, vp);
     }
 
     /// Pointer drag by `(dx, dy)` viewport px: the content follows the pointer.
@@ -258,7 +285,7 @@ impl ZoomState {
             cx: cur.cx - dx / (photo.w * cur.scale),
             cy: cur.cy - dy / (photo.h * cur.scale),
         };
-        self.remembered = Some(clamp_view(raw, photo, vp));
+        self.commit_move(cur, raw, photo, vp);
     }
 
     /// Mini-map click/drag: centre the view on photo fraction `(fx, fy)`.
@@ -274,7 +301,7 @@ impl ZoomState {
             cx: fx,
             cy: fy,
         };
-        self.remembered = Some(clamp_view(raw, photo, vp));
+        self.commit_move(cur, raw, photo, vp);
     }
 
     /// Double-click: leave zoom if zoomed; else enter it (remembered scale, or
@@ -297,7 +324,13 @@ impl ZoomState {
             cx: fx,
             cy: fy,
         };
-        self.remembered = Some(clamp_view(raw, photo, vp));
+        let v = clamp_view(raw, photo, vp);
+        // The clamp lifts a tiny photo's level to its fit (above 400%); never
+        // remember more than the cap, as in `toggle`.
+        self.remembered = Some(View {
+            scale: v.scale.min(MAX_SCALE),
+            ..v
+        });
         self.active = true;
     }
 
@@ -655,5 +688,123 @@ mod tests {
         z.center_on(0.9, 0.9, PHOTO, VP);
         assert!(!z.active);
         assert!(z.remembered.is_none());
+    }
+
+    /// 2000x3000 portrait: at 0.5 it is 1000 px wide in the 1600 px viewport,
+    /// so its horizontal axis is centred and cannot pan.
+    const PORTRAIT: Size = Size {
+        w: 2000.0,
+        h: 3000.0,
+    };
+
+    fn remembered(z: &ZoomState) -> View {
+        z.remembered.expect("remembered view")
+    }
+
+    #[test]
+    fn below_fit_moves_keep_memory() {
+        // Spec §4 call 10: the carried 0.2 is below this photo's fit (0.25),
+        // so it shows at fit; arrows, drag and the mini-map do nothing here
+        // and must leave the remembered level and spot alone.
+        let mut z = active_at(0.2, 0.3, 0.3);
+        let before = remembered(&z);
+        for dir in [PanDir::Left, PanDir::Right, PanDir::Up, PanDir::Down] {
+            for amount in [PanAmount::Step, PanAmount::Half, PanAmount::Edge] {
+                z.pan(dir, amount, PHOTO, VP);
+            }
+        }
+        z.drag_by(300.0, -200.0, PHOTO, VP);
+        z.center_on(0.9, 0.1, PHOTO, VP);
+        assert_eq!(remembered(&z), before);
+        assert_eq!(
+            z.effective(PHOTO, VP),
+            Some(View {
+                scale: 0.25,
+                cx: 0.5,
+                cy: 0.5
+            })
+        );
+    }
+
+    #[test]
+    fn edge_noop_keeps_memory() {
+        // Spec §4 call 5: carried cx 0.95 clamps to 0.7333 here; moving
+        // further right changes nothing, so the carried 0.95 survives.
+        let mut z = active_at(0.5, 0.95, 0.5);
+        let before = remembered(&z);
+        z.pan(PanDir::Right, PanAmount::Step, PHOTO, VP);
+        z.pan(PanDir::Right, PanAmount::Edge, PHOTO, VP);
+        z.drag_by(-300.0, 0.0, PHOTO, VP); // content left = view right
+        z.center_on(1.0, 0.5, PHOTO, VP);
+        assert_eq!(remembered(&z), before);
+        // A real move still writes the (clamped) view it lands on.
+        z.pan(PanDir::Left, PanAmount::Step, PHOTO, VP);
+        let v = remembered(&z);
+        assert!(close(v.cx, 1.0 - 1600.0 / 6000.0 - 160.0 / 3000.0));
+    }
+
+    #[test]
+    fn toggle_on_portrait_keeps_remembered_spot() {
+        // Z must not bake this photo's clamp (cx 0.5) into the memory.
+        let mut z = active_at(0.5, 0.7, 0.4);
+        z.exit();
+        z.toggle(PORTRAIT, VP);
+        assert!(z.active);
+        assert_eq!(z.effective(PORTRAIT, VP).unwrap().cx, 0.5);
+        assert_eq!(
+            remembered(&z),
+            View {
+                scale: 0.5,
+                cx: 0.7,
+                cy: 0.4
+            }
+        );
+    }
+
+    #[test]
+    fn flip_round_trip_keeps_spot() {
+        // Spec §4 call 8: A -> B -> A, pressing arrows on B that can't move
+        // its centred axis, lands back on A's spot.
+        let mut z = active_at(0.5, 0.7, 0.4);
+        let on_a = z.effective(PHOTO, VP);
+        z.pan(PanDir::Left, PanAmount::Step, PORTRAIT, VP);
+        z.pan(PanDir::Right, PanAmount::Half, PORTRAIT, VP);
+        assert_eq!(z.effective(PHOTO, VP), on_a);
+    }
+
+    #[test]
+    fn tiny_image_first_toggle_seeds_at_most_max() {
+        // Fit is 8.0 here: 2x fit would remember 1600%.
+        let tiny = Size { w: 200.0, h: 100.0 };
+        let mut z = ZoomState::default();
+        z.toggle(tiny, VP);
+        assert!(z.active);
+        assert!(remembered(&z).scale <= MAX_SCALE);
+        assert_eq!(z.effective(tiny, VP).unwrap().scale, 8.0); // shown at fit
+    }
+
+    #[test]
+    fn tiny_image_double_click_remembers_at_most_max() {
+        let tiny = Size { w: 200.0, h: 100.0 };
+        let mut z = ZoomState::default();
+        z.double_click(CENTRE, tiny, VP);
+        assert!(z.active);
+        assert!(remembered(&z).scale <= MAX_SCALE);
+    }
+
+    #[test]
+    fn zoom_step_lands_on_100_both_ways() {
+        // Spec §4 call 11, through the model rather than `next_scale`.
+        let scale = |z: &ZoomState| z.effective(PHOTO, VP).unwrap().scale;
+        let mut z = active_at(0.9, 0.5, 0.5);
+        z.zoom_step(true, CENTRE, PHOTO, VP);
+        assert_eq!(scale(&z), 1.0);
+        z.zoom_step(true, CENTRE, PHOTO, VP);
+        assert_eq!(scale(&z), 1.25);
+        let mut z = active_at(1.1, 0.5, 0.5);
+        z.zoom_step(false, CENTRE, PHOTO, VP);
+        assert_eq!(scale(&z), 1.0);
+        z.zoom_step(false, CENTRE, PHOTO, VP);
+        assert_eq!(scale(&z), 0.8);
     }
 }
