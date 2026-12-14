@@ -94,6 +94,23 @@ fn clamp_view(v: View, photo: Size, vp: Size) -> View {
     }
 }
 
+/// Keyboard pan direction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PanDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Keyboard pan distance: a tenth or half of the viewport, or to the edge.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PanAmount {
+    Step,
+    Half,
+    Edge,
+}
+
 impl ZoomState {
     /// The clamped view for this photo/viewport; never writes `remembered`.
     /// `None` if either size has a zero or non-finite dimension.
@@ -191,6 +208,94 @@ impl ZoomState {
             scale: next,
             cx: px - (anchor.0 - vp.w / 2.0) / (photo.w * next),
             cy: py - (anchor.1 - vp.h / 2.0) / (photo.h * next),
+        };
+        self.remembered = Some(clamp_view(raw, photo, vp));
+        self.active = true;
+    }
+
+    /// Keyboard pan. Moves the clamped view by a viewport fraction (or to the
+    /// edge) and writes it back; a no-op when not zoomed.
+    pub fn pan(&mut self, dir: PanDir, amount: PanAmount, photo: Size, vp: Size) {
+        if !self.active {
+            return;
+        }
+        let Some(cur) = self.effective(photo, vp) else {
+            return;
+        };
+        let frac = match amount {
+            PanAmount::Step => 0.1,
+            PanAmount::Half => 0.5,
+            PanAmount::Edge => 0.0,
+        };
+        let horiz = matches!(dir, PanDir::Left | PanDir::Right);
+        let forward = matches!(dir, PanDir::Right | PanDir::Down);
+        let mut raw = cur;
+        let (c, photo_len, vp_len) = if horiz {
+            (&mut raw.cx, photo.w, vp.w)
+        } else {
+            (&mut raw.cy, photo.h, vp.h)
+        };
+        if amount == PanAmount::Edge {
+            // Beyond either bound; the clamp lands exactly on it.
+            *c = if forward { 1.0 } else { 0.0 };
+        } else {
+            let d = frac * vp_len / (photo_len * cur.scale);
+            *c += if forward { d } else { -d };
+        }
+        self.remembered = Some(clamp_view(raw, photo, vp));
+    }
+
+    /// Pointer drag by `(dx, dy)` viewport px: the content follows the pointer.
+    pub fn drag_by(&mut self, dx: f32, dy: f32, photo: Size, vp: Size) {
+        if !self.active {
+            return;
+        }
+        let Some(cur) = self.effective(photo, vp) else {
+            return;
+        };
+        let raw = View {
+            scale: cur.scale,
+            cx: cur.cx - dx / (photo.w * cur.scale),
+            cy: cur.cy - dy / (photo.h * cur.scale),
+        };
+        self.remembered = Some(clamp_view(raw, photo, vp));
+    }
+
+    /// Mini-map click/drag: centre the view on photo fraction `(fx, fy)`.
+    pub fn center_on(&mut self, fx: f32, fy: f32, photo: Size, vp: Size) {
+        if !self.active {
+            return;
+        }
+        let Some(cur) = self.effective(photo, vp) else {
+            return;
+        };
+        let raw = View {
+            scale: cur.scale,
+            cx: fx,
+            cy: fy,
+        };
+        self.remembered = Some(clamp_view(raw, photo, vp));
+    }
+
+    /// Double-click: leave zoom if zoomed; else enter it (remembered scale, or
+    /// 2x fit) centred on the photo point under `at` (viewport px, fit layout).
+    pub fn double_click(&mut self, at: (f32, f32), photo: Size, vp: Size) {
+        if self.active {
+            self.exit();
+            return;
+        }
+        if !valid(photo) || !valid(vp) {
+            return;
+        }
+        let fit = fit_scale(photo, vp);
+        let (w, h) = (photo.w * fit, photo.h * fit);
+        let fx = ((at.0 - (vp.w - w) / 2.0) / w).clamp(0.0, 1.0);
+        let fy = ((at.1 - (vp.h - h) / 2.0) / h).clamp(0.0, 1.0);
+        let scale = self.remembered.map_or(2.0 * fit, |v| v.scale);
+        let raw = View {
+            scale,
+            cx: fx,
+            cy: fy,
         };
         self.remembered = Some(clamp_view(raw, photo, vp));
         self.active = true;
@@ -365,5 +470,125 @@ mod tests {
     fn label_formats() {
         assert_eq!(label(1.0), "100%");
         assert_eq!(label(0.3125), "31%");
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-5
+    }
+
+    #[test]
+    fn pan_step_is_tenth_of_viewport() {
+        let mut z = active_at(0.5, 0.5, 0.5);
+        z.pan(PanDir::Right, PanAmount::Step, PHOTO, VP);
+        assert!(close(
+            z.effective(PHOTO, VP).unwrap().cx,
+            0.5 + 160.0 / 3000.0
+        ));
+    }
+
+    #[test]
+    fn pan_half_is_half_viewport() {
+        let mut z = active_at(0.5, 0.3, 0.5);
+        z.pan(PanDir::Right, PanAmount::Half, PHOTO, VP);
+        assert!(close(
+            z.effective(PHOTO, VP).unwrap().cx,
+            0.3 + 800.0 / 3000.0
+        ));
+    }
+
+    #[test]
+    fn pan_vertical_uses_viewport_height() {
+        let mut z = active_at(0.5, 0.5, 0.5);
+        z.pan(PanDir::Down, PanAmount::Step, PHOTO, VP);
+        assert!(close(
+            z.effective(PHOTO, VP).unwrap().cy,
+            0.5 + 100.0 / 2000.0
+        ));
+    }
+
+    #[test]
+    fn pan_edge_jumps() {
+        let mut z = active_at(0.5, 0.5, 0.5);
+        z.pan(PanDir::Left, PanAmount::Edge, PHOTO, VP);
+        let half_w = 1600.0 / (2.0 * 3000.0);
+        assert!(close(z.effective(PHOTO, VP).unwrap().cx, half_w));
+        z.pan(PanDir::Right, PanAmount::Edge, PHOTO, VP);
+        assert!(close(z.effective(PHOTO, VP).unwrap().cx, 1.0 - half_w));
+    }
+
+    #[test]
+    fn pan_at_edge_is_noop() {
+        let mut z = active_at(0.5, 0.5, 0.5);
+        z.pan(PanDir::Left, PanAmount::Edge, PHOTO, VP);
+        let before = z.effective(PHOTO, VP);
+        z.pan(PanDir::Left, PanAmount::Step, PHOTO, VP);
+        assert_eq!(z.effective(PHOTO, VP), before);
+    }
+
+    #[test]
+    fn drag_moves_content_with_pointer() {
+        let mut z = active_at(0.5, 0.5, 0.5);
+        z.drag_by(300.0, 0.0, PHOTO, VP);
+        let v = z.effective(PHOTO, VP).unwrap();
+        assert!(close(v.cx, 0.5 - 300.0 / 3000.0));
+        assert_eq!(v.cy, 0.5);
+    }
+
+    #[test]
+    fn center_on_minimap_point() {
+        let mut z = active_at(0.5, 0.5, 0.5);
+        z.center_on(0.8, 0.2, PHOTO, VP);
+        let v = z.effective(PHOTO, VP).unwrap();
+        // Legal centre range at 0.5: cx in [0.2667, 0.7333], cy in [0.25, 0.75].
+        assert!(close(v.cx, 1.0 - 1600.0 / 6000.0));
+        assert!(close(v.cy, 0.25));
+    }
+
+    #[test]
+    fn double_click_from_fit_zooms_on_point() {
+        let mut z = ZoomState::default();
+        // At fit (0.25) the photo is 1500x1000 at x=50, y=0; fraction (0.25, 0.25).
+        z.double_click((50.0 + 375.0, 250.0), PHOTO, VP);
+        assert!(z.active);
+        let v = z.effective(PHOTO, VP).unwrap();
+        assert_eq!(v.scale, 0.5);
+        assert!(close(v.cx, 1600.0 / 6000.0)); // 0.25 clamped to the left bound
+        assert!(close(v.cy, 0.25));
+    }
+
+    #[test]
+    fn double_click_outside_photo_clamps_fraction() {
+        let mut z = ZoomState::default();
+        z.double_click((0.0, 0.0), PHOTO, VP);
+        let v = z.effective(PHOTO, VP).unwrap();
+        assert!(close(v.cx, 1600.0 / 6000.0));
+        assert!(close(v.cy, 0.25));
+    }
+
+    #[test]
+    fn double_click_uses_remembered_scale() {
+        let mut z = active_at(1.0, 0.5, 0.5);
+        z.exit();
+        z.double_click(CENTRE, PHOTO, VP);
+        assert!(z.active);
+        assert_eq!(z.effective(PHOTO, VP).unwrap().scale, 1.0);
+    }
+
+    #[test]
+    fn double_click_when_zoomed_exits() {
+        let mut z = active_at(0.5, 0.4, 0.5);
+        z.double_click(CENTRE, PHOTO, VP);
+        assert!(!z.active);
+        assert_eq!(z.remembered.unwrap().cx, 0.4);
+    }
+
+    #[test]
+    fn pan_inactive_is_noop() {
+        let mut z = ZoomState::default();
+        z.pan(PanDir::Right, PanAmount::Half, PHOTO, VP);
+        z.drag_by(50.0, 50.0, PHOTO, VP);
+        z.center_on(0.9, 0.9, PHOTO, VP);
+        assert!(!z.active);
+        assert!(z.remembered.is_none());
     }
 }
