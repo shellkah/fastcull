@@ -512,6 +512,7 @@ fn build_culling_ui(
         let full = full.clone();
         let shown = shown.clone();
         let last_forward = last_forward.clone();
+        let wheel_acc = wheel_acc.clone();
         let pipeline = pipeline.clone();
         let current_shot = current_shot.clone();
         let current_gen = current_gen.clone();
@@ -554,6 +555,11 @@ fn build_culling_ui(
                     sh.zoomed = z.active;
                     before
                 };
+                // Leftover wheel travel was scrolled at another photo or
+                // zoom: drop it on navigation and on leaving zoom.
+                if !same || !z.active {
+                    wheel_acc.set(0.0);
+                }
                 // Full-res frames worth holding (spec §3.6 memory bound): the
                 // current one, plus while zoomed the next shot in the
                 // direction of travel, preloaded below. Not zoomed: only the
