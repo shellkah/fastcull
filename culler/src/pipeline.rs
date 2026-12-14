@@ -572,6 +572,33 @@ pub fn cache_full(d: &Delivery, keep: &[usize]) -> bool {
     d.full && d.real && keep.contains(&d.index)
 }
 
+/// What `request_current` does to the mini-map while zoomed. It only ever
+/// shows a fit-size decode: the full-res frame would be a second ~180 MB
+/// texture (and an aliased one) for a 168 px thumbnail.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MiniMapPaint {
+    /// Show this shot's cached fit decode.
+    Fit,
+    /// Leave it: it already holds this shot's fit, or nothing.
+    Keep,
+    /// Empty it until this shot's fit decode lands.
+    Clear,
+}
+
+/// `same` / `painted` as for `zoomed_paint`, read before this request paints:
+/// while this shot is up, every paint of it also set the mini-map to its fit
+/// (or left it empty), so keeping it is safe; after a navigation it holds the
+/// previous shot's.
+pub fn minimap_paint(fit_cached: bool, same: bool, painted: bool) -> MiniMapPaint {
+    if fit_cached {
+        MiniMapPaint::Fit
+    } else if same && painted {
+        MiniMapPaint::Keep
+    } else {
+        MiniMapPaint::Clear
+    }
+}
+
 #[cfg(test)]
 mod full_cache_tests {
     use super::*;
@@ -827,6 +854,20 @@ mod full_cache_tests {
             &d(5, "5.jpg", false, false),
             &now(5, "5.jpg", true, true)
         ));
+    }
+
+    #[test]
+    fn minimap_only_ever_shows_a_fit_of_this_shot() {
+        for (same, painted) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(minimap_paint(true, same, painted), MiniMapPaint::Fit);
+        }
+        // No fit cached: this shot already up keeps its own (fit or empty)
+        // thumbnail; anything else is another shot's, so it is cleared —
+        // never replaced by the full-res frame.
+        assert_eq!(minimap_paint(false, true, true), MiniMapPaint::Keep);
+        assert_eq!(minimap_paint(false, true, false), MiniMapPaint::Clear);
+        assert_eq!(minimap_paint(false, false, true), MiniMapPaint::Clear);
+        assert_eq!(minimap_paint(false, false, false), MiniMapPaint::Clear);
     }
 }
 

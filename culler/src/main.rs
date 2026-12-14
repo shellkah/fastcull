@@ -26,8 +26,8 @@ use input::{
     parse_tags, passes, step_filtered, to_key,
 };
 use pipeline::{
-    Delivery, FullCache, Pipeline, Shown, ZoomedPaint, cache_full, full_keep, interim,
-    prefetch_set, should_paint, to_slint_image, zoomed_paint,
+    Delivery, FullCache, MiniMapPaint, Pipeline, Shown, ZoomedPaint, cache_full, full_keep,
+    interim, minimap_paint, prefetch_set, should_paint, to_slint_image, zoomed_paint,
 };
 use startup::{Cli, reattach, resolve_buckets, validate_buckets};
 use std::cell::{Cell, RefCell};
@@ -443,15 +443,13 @@ fn build_culling_ui(
                         );
                     }
                     if paint {
-                        let image = ui::set_loupe(&app, &res.image);
+                        // The mini-map is left alone: it holds this shot's
+                        // fit, or stays empty until that lands — never a
+                        // second texture of the full frame.
+                        ui::set_loupe(&app, &res.image);
                         let mut sh = shown_w.lock().unwrap();
                         sh.painted = true;
                         sh.showing_full = true;
-                        drop(sh);
-                        // Mini-map: whatever is painted until a fit decode lands.
-                        if app.get_minimap_image().size().width == 0 {
-                            app.set_minimap_image(image);
-                        }
                     }
                 } else {
                     cache_w
@@ -598,26 +596,25 @@ fn build_culling_ui(
                                 }
                             }
                             ZoomedPaint::Clear => {
-                                app.set_current_image(slint::Image::default());
+                                ui::clear_loupe(&app);
                                 mark(false, false);
                             }
                             // Already up (e.g. its full frame: skip a ~180 MB
                             // re-marshal).
                             ZoomedPaint::Keep => {}
                         }
-                        // Mini-map: this shot's fit decode, else what is
-                        // painted — only if it is this shot's — else nothing.
-                        let on_screen = shown.lock().unwrap().painted;
-                        let thumb = fit_up
-                            .or_else(|| fit_img.as_deref().map(to_slint_image))
-                            .unwrap_or_else(|| {
-                                if on_screen {
-                                    app.get_current_image()
-                                } else {
-                                    slint::Image::default()
+                        // Mini-map: this shot's fit decode only, never the
+                        // full-res frame.
+                        match minimap_paint(fit_img.is_some(), same, painted) {
+                            MiniMapPaint::Fit => {
+                                if let Some(img) = &fit_img {
+                                    let thumb = fit_up.unwrap_or_else(|| to_slint_image(img));
+                                    app.set_minimap_image(thumb);
                                 }
-                            });
-                        app.set_minimap_image(thumb);
+                            }
+                            MiniMapPaint::Keep => {}
+                            MiniMapPaint::Clear => app.set_minimap_image(slint::Image::default()),
+                        }
                     }
                     // Fit first when missing: quick to decode, it becomes the
                     // soft interim + mini-map while the full-res one decodes.
@@ -637,11 +634,13 @@ fn build_culling_ui(
                         }
                     }
                 } else {
-                    // Show the cached fit decode immediately.
+                    // Show the cached fit decode immediately. The mini-map
+                    // (hidden until zoom) takes the same texture, so it never
+                    // holds another shot's fit while this one is up.
                     if let Some(app) = app_w.upgrade()
                         && let Some(img) = cache.lock().unwrap().get(cur)
                     {
-                        ui::set_loupe(&app, &img);
+                        app.set_minimap_image(ui::set_loupe(&app, &img));
                         mark(true, false);
                     }
                     // Request the exact target for current.

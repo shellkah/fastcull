@@ -185,6 +185,13 @@ pub fn set_loupe(app: &crate::AppWindow, img: &DecodedImage) -> slint::Image {
     image
 }
 
+/// Blank the loupe while nothing of the current shot is decoded yet, and its
+/// histogram with it so the previous photo's doesn't linger under the blank.
+pub fn clear_loupe(app: &crate::AppWindow) {
+    app.set_current_image(slint::Image::default());
+    app.set_histogram(ModelRc::default());
+}
+
 /// Full-resolution size of the file the loupe shows for the current shot, once
 /// a decode of that exact path has reported it (`DecodeResult::source_dims`).
 /// Keyed by path, so the RAW preview and the JPEG of a pair never share dims.
