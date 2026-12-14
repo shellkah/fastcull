@@ -46,7 +46,7 @@ export MACOSX_DEPLOYMENT_TARGET=11.0
 
 The `rfd` dependency is target-split in `culler/Cargo.toml` (Linux xdg-portal vs
 macOS AppKit); there is no `#[cfg(target_os)]` in the Rust source. macOS can't be
-built locally on a Linux box — CI (`macos-14` Apple Silicon) is the macOS
+built locally on a Linux box — CI (`macos-15` Apple Silicon) is the macOS
 build/test harness.
 
 ## The loop — CI enforces every one of these
@@ -85,7 +85,7 @@ app and driving the surface you touched.
 The released binary dynamically needs only `libturbojpeg` + `libfontconfig` at runtime (Skia is
 static). Re-pointing an existing public tag requires a force/delete — avoid once a release is out.
 
-macOS releases build natively on `macos-14` (Apple Silicon) into an **`arm64`**
+macOS releases build natively on `macos-15` (Apple Silicon) into an **`arm64`**
 `FastCull.app` (bundling `libturbojpeg` so the app is self-contained), packaged
 as `fastcull-vX.Y.Z-macos.dmg` and ad-hoc signed (not notarized — first launch
 needs the Gatekeeper right-click/`xattr` workaround, documented in the README).

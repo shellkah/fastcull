@@ -60,10 +60,10 @@ jobs:
   # macOS ships an Apple Silicon (arm64) .dmg only. Intel (x86_64) is dropped:
   # Apple stopped selling Intel Macs c.2023 and macOS 26 is the last to support
   # them, and GitHub's macos-13 Intel runners are scarce/deprecated. Building
-  # natively on macos-14 needs no lipo and no scarce Intel runner.
+  # natively on macos-15 needs no lipo and no scarce Intel runner.
   build-macos:
     name: build macos (arm64 dmg)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
