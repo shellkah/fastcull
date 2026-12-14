@@ -5,6 +5,8 @@ mod input;
 mod pipeline;
 mod startup;
 mod ui;
+#[allow(dead_code)] // layout/exit/label are wired up by later zoom tasks
+mod zoom;
 
 // Bundled IBM Plex fonts (culler/ui/fonts/) need no registration call here: Slint
 // 1.17 has no public `register_font_from_path`/`register_font_from_data` free
@@ -247,7 +249,7 @@ fn build_culling_ui(
     let app = AppWindow::new()?;
     let session = Rc::new(RefCell::new(session));
     let filter = Rc::new(RefCell::new(Filter::All));
-    let zoom = Rc::new(RefCell::new(ui::ZoomState::default()));
+    let zoom = Rc::new(RefCell::new(zoom::ZoomState::default()));
     // Sticky "prefer RAW" display source (r): persists across navigation like zoom.
     let show_raw = Rc::new(std::cell::Cell::new(false));
     let cache = Arc::new(Mutex::new(pipeline::LruCache::new(CACHE_BUDGET)));
@@ -355,7 +357,7 @@ fn build_culling_ui(
             let z = *zoom.borrow();
             // Show the best already-cached scale immediately.
             if let Some(app) = app_w.upgrade() {
-                if z.zoomed {
+                if z.active {
                     if let Some(img) = full_slot.lock().unwrap().get(cur) {
                         ui::set_loupe(&app, &img);
                     }
@@ -572,7 +574,6 @@ fn build_culling_ui(
                             s.current = idx;
                             s.mark_visited(idx);
                         }
-                        zoom.borrow_mut().on_navigate();
                         dirty.set(true); // current moved -> debounced autosave persists it
                         request_current();
                     }
@@ -589,8 +590,18 @@ fn build_culling_ui(
                     show_toast(label.to_string(), code);
                 }
                 Action::ToggleZoom => {
-                    zoom.borrow_mut().toggle();
-                    app.set_zoomed(zoom.borrow().zoomed);
+                    // Temporary wiring until Task 7: current image size + fixed viewport.
+                    let img = app.get_current_image().size();
+                    let photo = zoom::Size {
+                        w: img.width as f32,
+                        h: img.height as f32,
+                    };
+                    let vp = zoom::Size {
+                        w: 1600.0,
+                        h: 1000.0,
+                    };
+                    zoom.borrow_mut().toggle(photo, vp);
+                    app.set_zoomed(zoom.borrow().active);
                     request_current();
                 }
                 Action::ToggleRawPreview => {
@@ -702,7 +713,6 @@ fn build_culling_ui(
                         *filter.borrow(),
                     );
                     if session.borrow().current != before {
-                        zoom.borrow_mut().on_navigate();
                         request_current();
                     }
                     // Autosave is DEBOUNCED (flag + timer below) — a synchronous
