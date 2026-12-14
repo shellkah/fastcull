@@ -238,6 +238,27 @@ fn read_orientation(data: &[u8]) -> u16 {
 /// Errors: unreadable file -> `Io`; bytes that are neither a JPEG nor a previewable
 /// RAW -> `Unsupported`; corrupt/undecodable JPEG -> `Decode(msg)`. Never panics on bad input.
 pub fn decode(path: &Path, target: TargetSize) -> Result<DecodedImage, DecodeError> {
+    decode_with_source_dims(path, target).map(|(image, _)| image)
+}
+
+/// Header-only pixel dimensions of a JPEG, exactly as stored (no orientation
+/// applied, no pixels decompressed). Turbojpeg failures map to `Decode`.
+fn header_dims(jpeg: &[u8]) -> Result<(u32, u32), DecodeError> {
+    let mut dec = turbojpeg::Decompressor::new().map_err(|e| DecodeError::Decode(e.to_string()))?;
+    let header = dec
+        .read_header(jpeg)
+        .map_err(|e| DecodeError::Decode(e.to_string()))?;
+    Ok((header.width as u32, header.height as u32))
+}
+
+/// Like [`decode`], but also returns the photo's full-resolution size AFTER EXIF
+/// orientation, i.e. what a `TargetSize::Full` decode would yield — even when
+/// `target` is a fit/scaled decode. Zoom geometry and the zoom-% label need it
+/// while only the fit-size decode is on screen. Read from the JPEG header only.
+pub fn decode_with_source_dims(
+    path: &Path,
+    target: TargetSize,
+) -> Result<(DecodedImage, (u32, u32)), DecodeError> {
     let data = std::fs::read(path).map_err(DecodeError::Io)?;
     // The JPEG bytes to decode: the file itself if it's a JPEG, else a RAW's
     // embedded JPEG preview (Fuji RAF today). Neither branch copies.
@@ -257,8 +278,15 @@ pub fn decode(path: &Path, target: TargetSize) -> Result<DecodedImage, DecodeErr
         },
         TargetSize::Fit(w, h) => decode_fit(jpeg, w, h, orientation)?,
     };
+    // Orientations 5..=8 involve a 90-degree rotation, which swaps w/h.
+    let (sw, sh) = header_dims(jpeg)?;
+    let source_dims = if (5..=8).contains(&orientation) {
+        (sh, sw)
+    } else {
+        (sw, sh)
+    };
     let (rgba, w, h) = apply_orientation(decoded.rgba, decoded.w, decoded.h, orientation);
-    Ok(DecodedImage { w, h, rgba })
+    Ok((DecodedImage { w, h, rgba }, source_dims))
 }
 
 /// True if `data` starts with the JPEG SOI + marker magic (FF D8 FF).
@@ -544,6 +572,27 @@ mod tests {
         assert!(
             img.rgba.chunks_exact(4).all(|p| p[3] == 255),
             "alpha must be opaque 255 across the full resized buffer"
+        );
+    }
+
+    #[test]
+    fn source_dims_are_full_res_even_for_fit() {
+        let f = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/orientation_6.jpg");
+        let full = decode(&f, TargetSize::Full).unwrap();
+        let (img, dims) = decode_with_source_dims(&f, TargetSize::Fit(64, 64)).unwrap();
+        assert!(img.w <= 64 && img.h <= 64, "fit decode is small");
+        assert_eq!(dims, (full.w, full.h));
+    }
+
+    #[test]
+    fn source_dims_follow_orientation() {
+        let f = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/orientation_6.jpg");
+        let (_, (w, h)) = decode_with_source_dims(&f, TargetSize::Fit(64, 64)).unwrap();
+        assert!(
+            h > w,
+            "stored landscape, tagged 6 -> portrait dims, got {w}x{h}"
         );
     }
 

@@ -130,7 +130,7 @@ mod scheduler_tests {
     }
 }
 
-use culler_core::decode::{DecodedImage, TargetSize, decode, embedded_thumbnail};
+use culler_core::decode::{DecodedImage, TargetSize, decode_with_source_dims, embedded_thumbnail};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -308,10 +308,18 @@ pub struct DecodeRequest {
 }
 
 /// A decoded result handed back to the event loop.
+// `path` / `source_dims` are not read by main.rs yet; the zoom tasks that follow
+// consume them. Drop this allow once they do.
+#[allow(dead_code)]
 pub struct DecodeResult {
     pub req: Request,
     pub target: TargetSize,
     pub image: Arc<DecodedImage>,
+    /// The photo this result was decoded from.
+    pub path: PathBuf,
+    /// Full-resolution oriented size; `None` for the EXIF-thumbnail fast path
+    /// and for placeholders (neither knows the real source size).
+    pub source_dims: Option<(u32, u32)>,
 }
 
 /// Marshal straight-RGBA8 into a `slint::Image` (the ONLY such conversion in the app).
@@ -364,13 +372,17 @@ impl Pipeline {
                             req: job.req,
                             target: job.target,
                             image: Arc::new(t),
+                            path: job.path.clone(),
+                            source_dims: None,
                         });
                     }
-                    match decode(&job.path, job.target) {
-                        Ok(img) => on_ready(DecodeResult {
+                    match decode_with_source_dims(&job.path, job.target) {
+                        Ok((img, dims)) => on_ready(DecodeResult {
                             req: job.req,
                             target: job.target,
                             image: Arc::new(img),
+                            path: job.path.clone(),
+                            source_dims: Some(dims),
                         }),
                         Err(e) => {
                             // I1 follow-up: placeholder only for the current shot
@@ -381,6 +393,8 @@ impl Pipeline {
                                     req: job.req,
                                     target: job.target,
                                     image: Arc::new(placeholder_image()),
+                                    path: job.path.clone(),
+                                    source_dims: None,
                                 });
                             }
                             eprintln!("decode {:?} failed: {:?}", job.path, e);
