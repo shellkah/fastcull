@@ -586,6 +586,17 @@ mod tests {
     }
 
     #[test]
+    fn source_dims_unrotated_are_the_stored_size() {
+        // No EXIF, so orientation is the identity: the header's own size,
+        // full-res even for a fit decode, never swapped.
+        let jpeg = synth_jpeg(64, 48);
+        let (_dir, path) = write_temp_jpeg(&jpeg);
+        let (img, dims) = decode_with_source_dims(&path, TargetSize::Fit(32, 32)).unwrap();
+        assert_eq!((img.w, img.h), (32, 24), "fit decode is small");
+        assert_eq!(dims, (64, 48));
+    }
+
+    #[test]
     fn source_dims_follow_orientation() {
         let f = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/orientation_6.jpg");
