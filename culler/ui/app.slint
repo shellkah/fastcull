@@ -202,12 +202,13 @@ export component AppWindow inherits Window {
                 // living beside it in a side column.
                 Loupe {
                     // Fill the stage explicitly. Without a width/height the Loupe
-                    // takes its *preferred* size, which the 1:1-zoom Image (native
-                    // pixels, ImageFit.preserve, no width/height) reports as the
-                    // photo's full resolution — so the loupe ballooned to the
-                    // image's native width and overflowed the window horizontally,
-                    // shifting/resizing per photo. Binding to the parent stage
-                    // bounds it; Loupe's own clip:true still handles 1:1 pan overflow.
+                    // takes its *preferred* size — the old 1:1-zoom Image (native
+                    // pixels, no width/height) reported the photo's full
+                    // resolution, so the loupe ballooned past the window,
+                    // resizing per photo. Binding to the parent stage bounds it,
+                    // and the zoom geometry Rust computes is relative to this
+                    // stage (`stage-w/h`); Loupe's own clip:true crops the zoomed
+                    // photo's overflow.
                     width: parent.width;
                     height: parent.height;
                     source: root.current-image;

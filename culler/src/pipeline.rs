@@ -140,7 +140,7 @@ struct CacheEntry {
 }
 
 /// Memory-budgeted LRU of fit-size RGBA textures, keyed by shot index.
-/// Full/1:1 decodes never enter here (see Task 7's dedicated slot).
+/// Full-resolution decodes never enter here (they go to `FullCache`).
 pub struct LruCache {
     budget: usize,
     used: usize,
@@ -308,9 +308,6 @@ pub struct DecodeRequest {
 }
 
 /// A decoded result handed back to the event loop.
-// `path` / `source_dims` are not read by main.rs yet; the zoom tasks that follow
-// consume them. Drop this allow once they do.
-#[allow(dead_code)]
 pub struct DecodeResult {
     pub req: Request,
     pub target: TargetSize,
@@ -436,7 +433,6 @@ pub struct FullCache {
     entries: Vec<(usize, PathBuf, Arc<DecodedImage>)>,
 }
 
-#[allow(dead_code)] // `retain_only` is wired in Task 7; drop this allow when used
 impl FullCache {
     pub fn new(cap: usize) -> Self {
         Self {
@@ -479,8 +475,6 @@ pub enum Interim {
     Clear,
 }
 
-// Wired in Task 7; drop this allow when used.
-#[allow(dead_code)]
 pub fn interim(full_cached: bool, fit_cached: bool) -> Interim {
     if full_cached {
         Interim::Full
@@ -493,7 +487,6 @@ pub fn interim(full_cached: bool, fit_cached: bool) -> Interim {
 
 /// A decode result as seen by the delivery hop. `fresh` is the caller's
 /// `is_fresh_delivery` result.
-#[allow(dead_code)] // wired in Task 7; drop this allow when used
 pub struct Delivery<'a> {
     pub index: usize,
     pub path: &'a Path,
@@ -502,7 +495,6 @@ pub struct Delivery<'a> {
 }
 
 /// What the loupe is showing right now.
-#[allow(dead_code)] // wired in Task 7; drop this allow when used
 pub struct Shown<'a> {
     pub index: usize,
     pub path: &'a Path,
@@ -514,8 +506,6 @@ pub struct Shown<'a> {
 /// preload that lands after the user navigated onto it paints rather than being
 /// decoded twice. Fit keeps the I2 freshness rule and never overwrites a Full
 /// frame already on screen.
-// Wired in Task 7; drop this allow when used.
-#[allow(dead_code)]
 pub fn should_paint(d: &Delivery, now: &Shown) -> bool {
     if d.full {
         now.zoomed && d.index == now.index && d.path == now.path

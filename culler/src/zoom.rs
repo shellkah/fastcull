@@ -304,7 +304,7 @@ impl ZoomState {
     /// Which decode target the loupe needs right now.
     pub fn target(&self, fit_w: u32, fit_h: u32) -> TargetSize {
         if self.active {
-            TargetSize::Full // bypasses the LRU cache (dedicated slot)
+            TargetSize::Full // bypasses the fit LRU (cached in `pipeline::FullCache`)
         } else {
             TargetSize::Fit(fit_w, fit_h)
         }
@@ -314,6 +314,33 @@ impl ZoomState {
 /// Zoom readout, e.g. `100%`.
 pub fn label(scale: f32) -> String {
     format!("{}%", (scale * 100.0).round() as i32)
+}
+
+/// Logical px of wheel travel per zoom step. Slint's winit backend turns one
+/// mouse-wheel notch into 60 logical px (`LineDelta * 60`); touchpads send
+/// smaller pixel deltas. Tune in the smoke test.
+pub const WHEEL_PX_PER_STEP: f32 = 40.0;
+/// Most zoom steps one wheel event may produce (fit to 400% is ~13).
+const MAX_WHEEL_STEPS: f32 = 32.0;
+
+/// Fold one wheel `delta` (logical px; positive = wheel turned away from the
+/// user = zoom in) into the running accumulator `acc`. Returns the zoom steps
+/// to apply (positive = in) and the new accumulator. A reversal drops the
+/// leftover travel of the old direction, so the first notch back responds.
+pub fn wheel_steps(acc: f32, delta: f32) -> (i32, f32) {
+    if !delta.is_finite() || delta == 0.0 {
+        return (0, acc);
+    }
+    let base = if acc * delta < 0.0 { 0.0 } else { acc };
+    let total = base + delta;
+    let raw = (total / WHEEL_PX_PER_STEP).trunc();
+    let steps = raw.clamp(-MAX_WHEEL_STEPS, MAX_WHEEL_STEPS);
+    let rest = if steps == raw {
+        total - steps * WHEEL_PX_PER_STEP
+    } else {
+        0.0
+    };
+    (steps as i32, rest)
 }
 
 #[cfg(test)]
@@ -580,6 +607,33 @@ mod tests {
         z.double_click(CENTRE, PHOTO, VP);
         assert!(!z.active);
         assert_eq!(z.remembered.unwrap().cx, 0.4);
+    }
+
+    #[test]
+    fn wheel_accumulates_to_whole_steps() {
+        // Half a step: nothing yet, travel kept.
+        assert_eq!(wheel_steps(0.0, 20.0), (0, 20.0));
+        // One notch (60) on top of 20: two steps, nothing left over.
+        assert_eq!(wheel_steps(20.0, 60.0), (2, 0.0));
+        // Away from the user zooms in, towards zooms out.
+        assert_eq!(wheel_steps(0.0, 60.0), (1, 20.0));
+        assert_eq!(wheel_steps(0.0, -60.0), (-1, -20.0));
+    }
+
+    #[test]
+    fn wheel_reversal_drops_old_travel() {
+        // 30 px banked towards zoom-in, then a 40 px pull: one step out at once.
+        assert_eq!(wheel_steps(30.0, -40.0), (-1, 0.0));
+        assert_eq!(wheel_steps(-30.0, 10.0), (0, 10.0));
+    }
+
+    #[test]
+    fn wheel_ignores_junk_and_caps_steps() {
+        assert_eq!(wheel_steps(12.0, 0.0), (0, 12.0));
+        assert_eq!(wheel_steps(12.0, f32::NAN), (0, 12.0));
+        assert_eq!(wheel_steps(12.0, f32::INFINITY), (0, 12.0));
+        assert_eq!(wheel_steps(0.0, 1.0e9), (32, 0.0));
+        assert_eq!(wheel_steps(0.0, -1.0e9), (-32, 0.0));
     }
 
     #[test]
