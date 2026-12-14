@@ -528,12 +528,15 @@ pub fn full_keep(cur: usize, preload: Option<usize>, zoomed: bool) -> Vec<usize>
 }
 
 /// A decode result as seen by the delivery hop. `fresh` is the caller's
-/// `is_fresh_delivery` result.
+/// `is_fresh_delivery` result. `real`: a decode of the file itself
+/// (`source_dims` known), not an EXIF thumbnail or a failed decode's
+/// placeholder.
 pub struct Delivery<'a> {
     pub index: usize,
     pub path: &'a Path,
     pub full: bool,
     pub fresh: bool,
+    pub real: bool,
 }
 
 /// What the loupe is showing right now.
@@ -546,14 +549,27 @@ pub struct Shown<'a> {
 
 /// Whether a delivery may paint. Full ignores generation on purpose: an in-flight
 /// preload that lands after the user navigated onto it paints rather than being
-/// decoded twice. Fit keeps the I2 freshness rule and never overwrites a Full
-/// frame already on screen.
+/// decoded twice — but only once (an R5 duplicate's second result would be a
+/// second ~180 MB marshal of the frame already up), and never a failed decode's
+/// placeholder over a good fit. Fit keeps the I2 freshness rule and never
+/// overwrites a Full frame already on screen; a stale Fit paints only if it is
+/// the shown shot's own real decode (it replaces an EXIF-thumbnail interim).
 pub fn should_paint(d: &Delivery, now: &Shown) -> bool {
+    let shown = d.index == now.index && d.path == now.path;
     if d.full {
-        now.zoomed && d.index == now.index && d.path == now.path
+        d.real && now.zoomed && shown && !now.showing_full
+    } else if d.fresh {
+        !(now.zoomed && now.showing_full)
     } else {
-        d.fresh && !(now.zoomed && now.showing_full)
+        d.real && shown && !now.showing_full
     }
+}
+
+/// Whether a full-res delivery may enter `FullCache`: a real decode (a cached
+/// placeholder would be served forever and never retried) of a shot in the
+/// keep-set (R8).
+pub fn cache_full(d: &Delivery, keep: &[usize]) -> bool {
+    d.full && d.real && keep.contains(&d.index)
 }
 
 #[cfg(test)]
@@ -678,12 +694,22 @@ mod full_cache_tests {
         assert_eq!(full_keep(5, None, false), vec![5]);
     }
 
+    /// A real decode (source size known).
     fn d<'a>(index: usize, path: &'a str, full: bool, fresh: bool) -> Delivery<'a> {
         Delivery {
             index,
             path: Path::new(path),
             full,
             fresh,
+            real: true,
+        }
+    }
+
+    /// An EXIF thumbnail or a failed decode's placeholder.
+    fn not_real<'a>(index: usize, path: &'a str, full: bool, fresh: bool) -> Delivery<'a> {
+        Delivery {
+            real: false,
+            ..d(index, path, full, fresh)
         }
     }
 
@@ -738,14 +764,68 @@ mod full_cache_tests {
     }
 
     #[test]
-    fn stale_fit_never_paints() {
-        assert!(!should_paint(
+    fn duplicate_full_does_not_repaint() {
+        // The R5 duplicate request (flipping onto an in-flight preload): its
+        // second result is the frame already up — no second ~180 MB marshal.
+        for fresh in [false, true] {
+            assert!(!should_paint(
+                &d(5, "5.jpg", true, fresh),
+                &now(5, "5.jpg", true, true)
+            ));
+        }
+    }
+
+    #[test]
+    fn failed_full_never_paints_or_caches() {
+        // A failed full decode's placeholder must not cover a good fit, nor
+        // be cached (it would be served forever, never retried).
+        let failed = not_real(5, "5.jpg", true, true);
+        assert!(!should_paint(&failed, &now(5, "5.jpg", true, false)));
+        assert!(!cache_full(&failed, &[5, 6]));
+    }
+
+    #[test]
+    fn cache_full_keeps_real_frames_in_the_keep_set_only() {
+        assert!(cache_full(&d(5, "5.jpg", true, false), &[5, 6]));
+        assert!(cache_full(&d(6, "6.jpg", true, true), &[5, 6]));
+        // R8: a late full decode outside the keep-set is dropped.
+        assert!(!cache_full(&d(7, "7.jpg", true, true), &[5, 6]));
+        // Fit results go to the LRU, never here.
+        assert!(!cache_full(&d(5, "5.jpg", false, true), &[5, 6]));
+    }
+
+    #[test]
+    fn stale_fit_of_the_shown_shot_paints() {
+        // The shown shot's own real fit decode that landed stale (e.g. the
+        // prefetch job whose EXIF thumbnail is what the LRU served as the
+        // interim): paint it over the ~160 px mush. I2-safe: it is this
+        // shot's file and never replaces a full frame.
+        assert!(should_paint(
+            &d(5, "5.jpg", false, false),
+            &now(5, "5.jpg", true, false)
+        ));
+        assert!(should_paint(
             &d(5, "5.jpg", false, false),
             &now(5, "5.jpg", false, false)
         ));
+    }
+
+    #[test]
+    fn stale_fit_never_paints_another_shot_a_thumbnail_or_over_full() {
+        let zoomed = now(5, "5.jpg", true, false);
+        // I2: another shot, or another file of this shot (RAW toggle).
+        assert!(!should_paint(&d(4, "4.jpg", false, false), &zoomed));
+        assert!(!should_paint(&d(5, "5.raf", false, false), &zoomed));
+        // A stale thumbnail or placeholder is never better than what is up.
+        assert!(!should_paint(&not_real(5, "5.jpg", false, false), &zoomed));
+        assert!(!should_paint(
+            &not_real(5, "5.jpg", false, false),
+            &now(5, "5.jpg", false, false)
+        ));
+        // Never over the full frame.
         assert!(!should_paint(
             &d(5, "5.jpg", false, false),
-            &now(5, "5.jpg", true, false)
+            &now(5, "5.jpg", true, true)
         ));
     }
 }

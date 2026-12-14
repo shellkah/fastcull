@@ -26,8 +26,8 @@ use input::{
     parse_tags, passes, step_filtered, to_key,
 };
 use pipeline::{
-    Delivery, FullCache, Pipeline, Shown, ZoomedPaint, full_keep, interim, prefetch_set,
-    should_paint, to_slint_image, zoomed_paint,
+    Delivery, FullCache, Pipeline, Shown, ZoomedPaint, cache_full, full_keep, interim,
+    prefetch_set, should_paint, to_slint_image, zoomed_paint,
 };
 use startup::{Cli, reattach, resolve_buckets, validate_buckets};
 use std::cell::{Cell, RefCell};
@@ -395,15 +395,19 @@ fn build_culling_ui(
                 // enough (a still-in-flight OLD Fit for the current index
                 // must not overwrite a fresh Full after a `Z` toggle bumps
                 // the generation). `should_paint` keeps that rule for Fit
-                // results; a Full one paints only while zoomed AND for the
-                // exact shot + file on screen, whatever its generation, so a
-                // preload that lands after the user flipped onto it is used
-                // rather than decoded twice. Fit caching stays unconditional
-                // below: a decoded image is valid for its index regardless
-                // of staleness. Full caching is not (R8): only the shots in
-                // the keep-set may enter the cap-2 `FullCache`, so a late,
-                // no-longer-wanted full decode can't evict the current or
-                // preload frame (spec §3.6 memory bound).
+                // results (bar the shown shot's own real fit, which may
+                // replace a thumbnail interim); a Full one paints only while
+                // zoomed AND for the exact shot + file on screen, whatever
+                // its generation, so a preload that lands after the user
+                // flipped onto it is used rather than decoded twice — once,
+                // and never a failed decode's placeholder. Fit caching stays
+                // unconditional below: a decoded image is valid for its index
+                // regardless of staleness. Full caching is not (R8,
+                // `cache_full`): only real decodes of the keep-set's shots
+                // may enter the cap-2 `FullCache`, so a late, no-longer-
+                // wanted full decode can't evict the current or preload frame
+                // (spec §3.6 memory bound) and a placeholder is never served
+                // in place of a retry.
                 let is_fresh = pipeline::is_fresh_delivery(
                     &res.req,
                     cur_w.load(Ordering::SeqCst),
@@ -421,12 +425,13 @@ fn build_culling_ui(
                         path: &res.path,
                         full: is_full,
                         fresh: is_fresh,
+                        real: res.source_dims.is_some(),
                     };
                     (
                         should_paint(&d, &sh.as_shown()),
                         res.req.index == sh.index && res.path == sh.path,
                         sh.zoomed,
-                        sh.full_keep.contains(&res.req.index),
+                        cache_full(&d, &sh.full_keep),
                     )
                 };
                 if is_full {
