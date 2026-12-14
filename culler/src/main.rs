@@ -26,7 +26,7 @@ use input::{
     Action, Filter, InputContext, apply_action, key_to_action, nearest_passing, next_filter,
     parse_tags, passes, to_key,
 };
-use pipeline::{FullSlot, Pipeline, prefetch_set, to_slint_image};
+use pipeline::{FullCache, Pipeline, prefetch_set, to_slint_image};
 use startup::{Cli, reattach, resolve_buckets, validate_buckets};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -253,7 +253,7 @@ fn build_culling_ui(
     // Sticky "prefer RAW" display source (r): persists across navigation like zoom.
     let show_raw = Rc::new(std::cell::Cell::new(false));
     let cache = Arc::new(Mutex::new(pipeline::LruCache::new(CACHE_BUDGET)));
-    let full_slot = Arc::new(Mutex::new(FullSlot::default()));
+    let full_slot = Arc::new(Mutex::new(FullCache::new(2)));
     // The shot the loupe is showing — the delivery-time freshness check reads
     // this on the event loop before painting any decode result.
     let current_shot = Arc::new(std::sync::atomic::AtomicUsize::new(
@@ -305,7 +305,11 @@ fn build_culling_ui(
                 );
                 match res.target {
                     TargetSize::Full => {
-                        full_w.lock().unwrap().set(res.req.index, res.image.clone());
+                        full_w.lock().unwrap().put(
+                            res.req.index,
+                            res.path.clone(),
+                            res.image.clone(),
+                        );
                         if is_fresh {
                             ui::set_loupe(&app, &res.image);
                         }
@@ -358,7 +362,11 @@ fn build_culling_ui(
             // Show the best already-cached scale immediately.
             if let Some(app) = app_w.upgrade() {
                 if z.active {
-                    if let Some(img) = full_slot.lock().unwrap().get(cur) {
+                    if let Some(img) = full_slot
+                        .lock()
+                        .unwrap()
+                        .get(cur, ui::decode_path(&s.shots[cur], show_raw.get()))
+                    {
                         ui::set_loupe(&app, &img);
                     }
                 } else if let Some(img) = cache.lock().unwrap().get(cur) {

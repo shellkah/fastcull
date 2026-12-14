@@ -294,7 +294,7 @@ mod cache_tests {
 }
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -426,28 +426,236 @@ impl Pipeline {
     }
 }
 
-/// Single dedicated slot for the current 1:1/Full frame, kept OUT of the LRU so a
-/// ~180 MB RGBA decode never evicts prefetched fit-size neighbors (§12).
-#[derive(Default)]
-pub struct FullSlot {
-    pub index: Option<usize>,
-    pub image: Option<Arc<DecodedImage>>,
+/// Two-frame cache of full-resolution decodes (current + preloaded next), kept OUT
+/// of the fit-size LRU so a ~180 MB RGBA decode never evicts prefetched neighbors
+/// (§12). Keyed by (index, decode path) so a RAW/JPEG toggle never serves the
+/// wrong source. Oldest-inserted is evicted first.
+// Used only by tests until Task 7 wires it in; drop this allow then.
+#[allow(dead_code)]
+pub struct FullCache {
+    cap: usize,
+    /// Oldest first.
+    entries: Vec<(usize, PathBuf, Arc<DecodedImage>)>,
 }
 
-impl FullSlot {
-    /// Store the full decode for `index`, replacing any prior one.
-    pub fn set(&mut self, index: usize, image: Arc<DecodedImage>) {
-        self.index = Some(index);
-        self.image = Some(image);
+#[allow(dead_code)] // `retain_only` is wired in Task 7; drop this allow when used
+impl FullCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            entries: Vec::new(),
+        }
     }
 
-    /// The stored full image iff it is for `index`.
-    pub fn get(&self, index: usize) -> Option<Arc<DecodedImage>> {
-        if self.index == Some(index) {
-            self.image.clone()
-        } else {
-            None
+    /// The cached full decode of `path` at `index`, if any.
+    pub fn get(&self, index: usize, path: &Path) -> Option<Arc<DecodedImage>> {
+        self.entries
+            .iter()
+            .find(|(i, p, _)| *i == index && p == path)
+            .map(|(_, _, img)| img.clone())
+    }
+
+    /// Insert as newest; replaces an existing (index, path) entry, else evicts
+    /// the oldest at capacity.
+    pub fn put(&mut self, index: usize, path: PathBuf, img: Arc<DecodedImage>) {
+        self.entries
+            .retain(|(i, p, _)| !(*i == index && *p == path));
+        if self.cap > 0 && self.entries.len() >= self.cap {
+            self.entries.remove(0);
         }
+        self.entries.push((index, path, img));
+    }
+
+    /// Drop every entry whose index is not in `keep` (any path).
+    pub fn retain_only(&mut self, keep: &[usize]) {
+        self.entries.retain(|(i, _, _)| keep.contains(i));
+    }
+}
+
+/// What the loupe shows right after a navigation while zoomed, before the new
+/// photo's own decode lands: never the previous photo.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Interim {
+    Full,
+    Fit,
+    Clear,
+}
+
+// Wired in Task 7; drop this allow when used.
+#[allow(dead_code)]
+pub fn interim(full_cached: bool, fit_cached: bool) -> Interim {
+    if full_cached {
+        Interim::Full
+    } else if fit_cached {
+        Interim::Fit
+    } else {
+        Interim::Clear
+    }
+}
+
+/// A decode result as seen by the delivery hop. `fresh` is the caller's
+/// `is_fresh_delivery` result.
+#[allow(dead_code)] // wired in Task 7; drop this allow when used
+pub struct Delivery<'a> {
+    pub index: usize,
+    pub path: &'a Path,
+    pub full: bool,
+    pub fresh: bool,
+}
+
+/// What the loupe is showing right now.
+#[allow(dead_code)] // wired in Task 7; drop this allow when used
+pub struct Shown<'a> {
+    pub index: usize,
+    pub path: &'a Path,
+    pub zoomed: bool,
+    pub showing_full: bool,
+}
+
+/// Whether a delivery may paint. Full ignores generation on purpose: an in-flight
+/// preload that lands after the user navigated onto it paints rather than being
+/// decoded twice. Fit keeps the I2 freshness rule and never overwrites a Full
+/// frame already on screen.
+// Wired in Task 7; drop this allow when used.
+#[allow(dead_code)]
+pub fn should_paint(d: &Delivery, now: &Shown) -> bool {
+    if d.full {
+        now.zoomed && d.index == now.index && d.path == now.path
+    } else {
+        d.fresh && !(now.zoomed && now.showing_full)
+    }
+}
+
+#[cfg(test)]
+mod full_cache_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn img() -> Arc<DecodedImage> {
+        Arc::new(DecodedImage {
+            w: 1,
+            h: 1,
+            rgba: vec![0; 4],
+        })
+    }
+
+    #[test]
+    fn full_cache_misses_on_other_path() {
+        let mut c = FullCache::new(2);
+        c.put(3, PathBuf::from("a.jpg"), img());
+        assert!(c.get(3, Path::new("a.jpg")).is_some());
+        assert!(c.get(3, Path::new("a.raf")).is_none());
+        assert!(c.get(4, Path::new("a.jpg")).is_none());
+    }
+
+    #[test]
+    fn full_cache_evicts_oldest_at_cap() {
+        let mut c = FullCache::new(2);
+        c.put(1, PathBuf::from("1.jpg"), img());
+        c.put(2, PathBuf::from("2.jpg"), img());
+        c.put(3, PathBuf::from("3.jpg"), img());
+        assert!(c.get(1, Path::new("1.jpg")).is_none());
+        assert!(c.get(2, Path::new("2.jpg")).is_some());
+        assert!(c.get(3, Path::new("3.jpg")).is_some());
+        // Re-put counts as newest: 2 survives the next insert, 3 goes.
+        c.put(2, PathBuf::from("2.jpg"), img());
+        c.put(4, PathBuf::from("4.jpg"), img());
+        assert!(c.get(3, Path::new("3.jpg")).is_none());
+        assert!(c.get(2, Path::new("2.jpg")).is_some());
+        assert!(c.get(4, Path::new("4.jpg")).is_some());
+    }
+
+    #[test]
+    fn retain_only_drops_others() {
+        let mut c = FullCache::new(2);
+        c.put(1, PathBuf::from("1.jpg"), img());
+        c.put(2, PathBuf::from("2.jpg"), img());
+        c.retain_only(&[2, 9]);
+        assert!(c.get(1, Path::new("1.jpg")).is_none());
+        assert!(c.get(2, Path::new("2.jpg")).is_some());
+    }
+
+    #[test]
+    fn interim_prefers_full_then_fit() {
+        assert_eq!(interim(true, true), Interim::Full);
+        assert_eq!(interim(true, false), Interim::Full);
+        assert_eq!(interim(false, true), Interim::Fit);
+    }
+
+    #[test]
+    fn interim_clears_when_nothing_cached() {
+        assert_eq!(interim(false, false), Interim::Clear);
+    }
+
+    fn d<'a>(index: usize, path: &'a str, full: bool, fresh: bool) -> Delivery<'a> {
+        Delivery {
+            index,
+            path: Path::new(path),
+            full,
+            fresh,
+        }
+    }
+
+    fn now<'a>(index: usize, path: &'a str, zoomed: bool, showing_full: bool) -> Shown<'a> {
+        Shown {
+            index,
+            path: Path::new(path),
+            zoomed,
+            showing_full,
+        }
+    }
+
+    #[test]
+    fn full_paints_for_current_path_even_if_generation_old() {
+        // fresh = false models a preload from an older generation.
+        assert!(should_paint(
+            &d(5, "5.jpg", true, false),
+            &now(5, "5.jpg", true, false)
+        ));
+    }
+
+    #[test]
+    fn full_never_paints_when_not_zoomed_or_other_index_or_path() {
+        let n = now(5, "5.jpg", true, false);
+        assert!(!should_paint(
+            &d(5, "5.jpg", true, true),
+            &now(5, "5.jpg", false, false)
+        ));
+        assert!(!should_paint(&d(6, "5.jpg", true, true), &n));
+        assert!(!should_paint(&d(5, "5.raf", true, true), &n));
+    }
+
+    #[test]
+    fn fit_paints_when_fresh_unless_full_already_shown() {
+        assert!(should_paint(
+            &d(5, "5.jpg", false, true),
+            &now(5, "5.jpg", false, false)
+        ));
+        assert!(should_paint(
+            &d(5, "5.jpg", false, true),
+            &now(5, "5.jpg", true, false)
+        ));
+        assert!(!should_paint(
+            &d(5, "5.jpg", false, true),
+            &now(5, "5.jpg", true, true)
+        ));
+        // showing_full while not zoomed is stale state; Fit still paints.
+        assert!(should_paint(
+            &d(5, "5.jpg", false, true),
+            &now(5, "5.jpg", false, true)
+        ));
+    }
+
+    #[test]
+    fn stale_fit_never_paints() {
+        assert!(!should_paint(
+            &d(5, "5.jpg", false, false),
+            &now(5, "5.jpg", false, false)
+        ));
+        assert!(!should_paint(
+            &d(5, "5.jpg", false, false),
+            &now(5, "5.jpg", true, false)
+        ));
     }
 }
 
