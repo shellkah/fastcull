@@ -120,7 +120,7 @@ pub fn scan_report(dir: &Path) -> Result<(Vec<Shot>, Vec<PathBuf>), ScanError> {
             }
             None => {
                 match group.raw {
-                    // A previewable RAW-only stem (Fuji RAF) is a cullable shot,
+                    // A previewable RAW-only stem (any rawler format) is a cullable shot,
                     // shown via its embedded JPEG. Capture/EXIF come from that JPEG.
                     Some(raw) if raw_ext_supported(&raw) => {
                         let (capture, exif) = read_exif_data_raf(&raw);
@@ -133,7 +133,7 @@ pub fn scan_report(dir: &Path) -> Result<(Vec<Shot>, Vec<PathBuf>), ScanError> {
                             exif,
                         });
                     }
-                    // Non-previewable RAW (CR3/NEF/…): report it, unchanged.
+                    // RAW whose extension rawler does not read: report it, unchanged.
                     Some(raw) => raw_only.push(raw),
                     // Orphan sidecar with neither JPEG nor RAW — dropped, as before.
                     None => {}
@@ -159,7 +159,7 @@ fn ext_lower(path: &Path) -> Option<String> {
         .map(|e| e.to_ascii_lowercase())
 }
 
-/// True when `path`'s extension has an embedded-preview extractor (Fuji RAF today).
+/// True when `path`'s extension is a RAW format rawler reads.
 fn raw_ext_supported(path: &Path) -> bool {
     ext_lower(path)
         .as_deref()
@@ -514,17 +514,15 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    // `raw_only` is empty in practice now that every RAW_EXTS entry is promotable
+    // (see `preview_supported`); a non-promotable RAW cannot be built from real extensions.
     #[test]
-    fn raw_only_stem_is_reported_and_is_not_a_shot() {
+    fn scan_hides_the_raw_only_report() {
         let dir = unique_temp_dir("rawonly");
-        touch(&dir.join("IMG_0001.JPG")); // a normal shot
-        touch(&dir.join("IMG_0002.CR3")); // RAW with no JPEG sibling
-
+        touch(&dir.join("IMG_0001.JPG"));
         let (shots, raw_only) = scan_report(&dir).unwrap();
         assert_eq!(stems(&shots), vec!["IMG_0001".to_string()]);
-        assert_eq!(raw_only, vec![dir.join("IMG_0002.CR3")]);
-
-        // scan() hides the report and returns only the cullable shots.
+        assert!(raw_only.is_empty());
         assert_eq!(stems(&scan(&dir).unwrap()), vec!["IMG_0001".to_string()]);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -736,12 +734,27 @@ mod tests {
     }
 
     #[test]
-    fn cr3_only_stem_stays_raw_only_not_a_shot() {
+    fn cr3_only_stem_is_promoted() {
         let dir = unique_temp_dir("cr3only");
-        touch(&dir.join("IMG_0001.CR3")); // no previewable extractor -> unchanged behavior
+        touch(&dir.join("IMG_0001.CR3"));
         let (shots, raw_only) = scan_report(&dir).unwrap();
-        assert!(shots.is_empty());
-        assert_eq!(raw_only, vec![dir.join("IMG_0001.CR3")]);
+        assert_eq!(stems(&shots), vec!["IMG_0001".to_string()]);
+        assert_eq!(shots[0].raw, Some(dir.join("IMG_0001.CR3")));
+        assert!(raw_only.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn nef_and_arw_only_stems_are_promoted() {
+        let dir = unique_temp_dir("nefarw");
+        touch(&dir.join("A_0001.NEF"));
+        touch(&dir.join("B_0002.ARW"));
+        let (shots, raw_only) = scan_report(&dir).unwrap();
+        assert_eq!(
+            stems(&shots),
+            vec!["A_0001".to_string(), "B_0002".to_string()]
+        );
+        assert!(raw_only.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 

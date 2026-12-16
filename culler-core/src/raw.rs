@@ -1,14 +1,21 @@
 //! RAW container parsing: locate the full-size JPEG preview a RAW file embeds,
-//! so the existing JPEG decode path can render it. Pure, GUI-free, dependency-
-//! free — byte parsing only. Fuji RAF is the only format supported today;
-//! `preview_supported` is the seam where more plug in.
+//! so the existing JPEG decode path can render it. `embedded_jpeg` is pure byte
+//! parsing for Fuji RAF; `preview_supported` is the extension gate and defers to
+//! rawler's format list, so every `RAW_EXTS` format rawler reads counts as cullable.
 
-/// True if a RAW file with this lower-cased, no-dot extension has an embedded-
-/// preview extractor. Extension-gated because `scan` groups by extension and
-/// must decide cullability without opening every file; the real decode still
-/// content-dispatches through `embedded_jpeg`, so a mislabeled file fails closed.
+use crate::model::RAW_EXTS;
+
+/// True if a RAW file with this lower-cased, no-dot extension is one we can
+/// show: a `RAW_EXTS` entry that rawler reads. Extension-gated because `scan`
+/// groups by extension and must decide cullability without opening every file;
+/// the real decode still content-dispatches, so a mislabeled file fails closed.
+/// Reads only rawler's static extension table (no decode), so it is safe outside
+/// the develop pool.
 pub fn preview_supported(ext_lower: &str) -> bool {
-    matches!(ext_lower, "raf")
+    RAW_EXTS.contains(&ext_lower)
+        && rawler::decoders::supported_extensions()
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(ext_lower))
 }
 
 /// The 16-byte magic every Fuji RAF starts with.
@@ -76,10 +83,12 @@ mod tests {
     }
 
     #[test]
-    fn preview_supported_is_raf_only() {
-        assert!(preview_supported("raf"));
-        assert!(!preview_supported("cr3"));
-        assert!(!preview_supported("nef"));
+    fn preview_supported_covers_rawler_formats() {
+        for ext in [
+            "raf", "cr3", "nef", "arw", "dng", "rw2", "orf", "pef", "srw", "cr2",
+        ] {
+            assert!(preview_supported(ext), "{ext}");
+        }
         assert!(!preview_supported("jpg"));
         assert!(!preview_supported(""));
     }

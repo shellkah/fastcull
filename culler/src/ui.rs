@@ -588,9 +588,14 @@ mod raw_source_tests {
             showing(&shot(Some("/s/S.JPG"), Some("/s/S.RAF")), true),
             Showing::Raw
         );
-        // CR3 pair: not previewable, stays JPEG even when prefer_raw.
+        // CR3 pair: previewable, follows prefer_raw.
         assert_eq!(
             showing(&shot(Some("/s/S.JPG"), Some("/s/S.CR3")), true),
+            Showing::Raw
+        );
+        // Extension rawler doesn't read: stays JPEG even when prefer_raw.
+        assert_eq!(
+            showing(&shot(Some("/s/S.JPG"), Some("/s/S.XYZ")), true),
             Showing::Jpeg
         );
     }
@@ -616,9 +621,9 @@ mod raw_source_tests {
         assert!(o2.flip);
         assert_eq!(o2.toast, "showing JPEG");
         // Non-previewable RAW in a pair: no flip, names the extension.
-        let o3 = on_raw_key(&shot(Some("/s/S.JPG"), Some("/s/S.CR3")), false);
+        let o3 = on_raw_key(&shot(Some("/s/S.JPG"), Some("/s/S.XYZ")), false);
         assert!(!o3.flip);
-        assert_eq!(o3.toast, "RAW preview unsupported (.cr3)");
+        assert_eq!(o3.toast, "RAW preview unsupported (.xyz)");
         // JPEG-only: no flip.
         let o4 = on_raw_key(&shot(Some("/s/S.JPG"), None), false);
         assert!(!o4.flip);
