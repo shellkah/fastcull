@@ -6,6 +6,8 @@ use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
+pub mod look;
+
 use crate::decode::DecodeError;
 
 /// Run `f`, turning a panic (rawler can panic on malformed files) into
