@@ -316,3 +316,10 @@ Settled 2026-12-14 for an autopilot run the user triggers after the zoom-navigat
 - **Not allowed unattended** (leave each as a PR open item): installing tools (`cargo install`,
   `apt`), triggering GitHub workflows (`workflow_dispatch`), and the interactive GUI smoke test.
   Keys can't be injected on this machine; a launch plus screenshot is fine.
+- **Pre-flight (2026-12-16, on `master` @ ceee323):** all passed — `cargo test --workspace`,
+  `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo metadata`, crates.io reachable (`cargo search`), CC0 sample URL reachable (`curl -I`),
+  both user photo folders readable, `gh auth status`, `git worktree list`. Screenshots: X11
+  session on `:0`, `spectacle` available (no `grim`/`scrot`). Nothing refused; no unprobed
+  command needs asking: sample downloads, crate fetches and a GUI launch on a scratch copy are
+  already allowed above.
