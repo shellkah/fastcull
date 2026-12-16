@@ -12,12 +12,21 @@ pub const FALLBACK_GAIN: f32 = 1.44;
 
 /// Preview pixels at or above this (linear) are treated as clipped and ignored.
 const PREVIEW_CLIP: f32 = 0.98;
-/// Upper percentiles (of the unclipped pixels) matched between raw and preview.
-/// The median alone under-exposed a low-key stage shot by ~1 stop (spec §6.5):
-/// the preview crushes its toe and rolls off its highlights, so the lower
-/// percentiles read a ratio well below the camera's real gain; only the upper
-/// ones are trustworthy.
-const MATCH_PERCENTILES: [f32; 3] = [0.90, 0.95, 0.98];
+/// Midtone band of the *preview* (linear) the gain is read from. Selecting by
+/// preview value, not by histogram rank, keeps the statistic on midtones for
+/// any scene: camera renders roll the raw clip off to white, so rank-based
+/// upper percentiles of a bright scene sit on that shoulder and under-read the
+/// gain, while a low-key scene's lower ranks sit in the crushed toe and do the
+/// same (spec §6.5, §9).
+const BAND_LO: f32 = 0.05;
+const BAND_HI: f32 = 0.5;
+
+/// Gamut compression (ACES-RGC style, spec §6.6): distances from the
+/// achromatic axis above `GAMUT_THRESHOLD` are soft-compressed so that a
+/// distance of `GAMUT_LIMIT` lands exactly on the gamut edge.
+pub const GAMUT_THRESHOLD: f32 = 0.8;
+pub const GAMUT_LIMIT: f32 = 1.2;
+const GAMUT_POWER: f32 = 1.2;
 
 fn srgb_oetf(l: f32) -> f32 {
     if l <= 0.003_130_8 {
@@ -41,69 +50,79 @@ pub fn flat_curve(x: f32, gain: f32) -> f32 {
     lifted.clamp(0.0, 1.0)
 }
 
-fn percentile(sorted: &[f32], p: f32) -> f32 {
-    let i = ((sorted.len() - 1) as f32 * p).round() as usize;
-    sorted[i]
-}
-
 /// Linear multiplier mapping the raw's tones onto the embedded preview's.
 /// Both slices are pixel-aligned linear luma (raw: 1.0 = clip; preview: 0..1);
-/// if lengths differ the common prefix is used. Pixels whose preview is
-/// clipped are dropped, then the ratio of several upper percentiles of raw vs
-/// preview is taken and the median ratio returned, clamped to
-/// `GAIN_MIN..=GAIN_MAX`. No usable pixels → `FALLBACK_GAIN`.
+/// if lengths differ the common prefix is used. Takes the median of the
+/// preview/raw ratio over pixels whose preview lies in the midtone band
+/// (`BAND_LO..=BAND_HI`, below `PREVIEW_CLIP`), clamped to `GAIN_MIN..=GAIN_MAX`.
+/// No pixels in the band -> `FALLBACK_GAIN`; band pixels but all-black raw ->
+/// `GAIN_MAX`.
 pub fn exposure_gain(raw_luma: &[f32], preview_luma_lin: &[f32]) -> f32 {
-    let (mut raw, mut prev): (Vec<f32>, Vec<f32>) = raw_luma
-        .iter()
-        .zip(preview_luma_lin)
-        .filter(|&(_, &p)| p < PREVIEW_CLIP)
-        .map(|(&r, &p)| (r, p))
-        .unzip();
-    if raw.is_empty() {
+    let mut in_band = 0usize;
+    let mut ratios: Vec<f32> = Vec::new();
+    for (&r, &p) in raw_luma.iter().zip(preview_luma_lin) {
+        if (BAND_LO..=BAND_HI).contains(&p) && p < PREVIEW_CLIP {
+            in_band += 1;
+            if r > 0.0 {
+                ratios.push(p / r);
+            }
+        }
+    }
+    if in_band == 0 {
         return FALLBACK_GAIN;
     }
-    raw.sort_by(f32::total_cmp);
-    prev.sort_by(f32::total_cmp);
-    let mut ratios: Vec<f32> = MATCH_PERCENTILES
-        .iter()
-        .filter_map(|&p| {
-            let (r, v) = (percentile(&raw, p), percentile(&prev, p));
-            (r > 0.0 && v > 0.0).then(|| v / r)
-        })
-        .collect();
     if ratios.is_empty() {
-        // Raw all black (can't scale up meaningfully) or preview all black.
-        return if raw.iter().all(|&r| r <= 0.0) {
-            GAIN_MAX
-        } else {
-            GAIN_MIN
-        };
+        return GAIN_MAX;
     }
     ratios.sort_by(f32::total_cmp);
     ratios[ratios.len() / 2].clamp(GAIN_MIN, GAIN_MAX)
 }
 
+/// ACES-RGC compression of one distance `d` (0 = on the achromatic axis,
+/// 1 = on the gamut edge): identity below the threshold, smooth above, with
+/// `GAMUT_LIMIT` mapped to 1.
+fn compress_distance(d: f32) -> f32 {
+    let (t, l, p) = (GAMUT_THRESHOLD, GAMUT_LIMIT, GAMUT_POWER);
+    if d <= t {
+        return d;
+    }
+    let scale = (l - t) / (((1.0 - t) / (l - t)).powf(-p) - 1.0).powf(1.0 / p);
+    let x = d - t;
+    t + x / (1.0 + (x / scale).powf(p)).powf(1.0 / p)
+}
+
 /// Soft gamut compression for linear sRGB that may be negative or > 1.
-/// Out-of-gamut colours are pulled toward the grey of equal luma just far
-/// enough to fit (hue order kept, greys untouched) instead of clipping each
-/// channel independently, which would shift hue. Output is in 0..=1.
+/// The achromatic axis is the peak channel (so the light's peak is kept and
+/// negatives do not collapse to luma); each channel's relative distance below
+/// it is soft-compressed (no plateau at the edge, hue order kept, greys
+/// untouched). A peak above 1 is then scaled to 1 and blended toward white by
+/// (peak-1)/(peak-min), so a colour over clip on every channel is neutral
+/// white and a near-clip colour desaturates rather than hue-shifting by
+/// clipping. Output is in 0..=1.
 pub fn gamut_compress(rgb: [f32; 3]) -> [f32; 3] {
-    let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-    let l = luma.clamp(0.0, 1.0);
-    // Largest k in 0..=1 such that l + k*(c - l) stays inside 0..=1 per channel.
-    let mut k = 1.0f32;
-    for c in rgb {
-        let d = c - l;
-        if d > 0.0 && l + d > 1.0 {
-            k = k.min((1.0 - l) / d);
-        } else if d < 0.0 && l + d < 0.0 {
-            k = k.min(l / -d);
+    let ach = rgb[0].max(rgb[1]).max(rgb[2]);
+    if ach <= 0.0 {
+        return [0.0; 3];
+    }
+    let c = rgb.map(|v| {
+        let d = (ach - v) / ach;
+        if d <= GAMUT_THRESHOLD {
+            v // untouched (exact, no round-trip drift)
+        } else {
+            ach - compress_distance(d) * ach
         }
+    });
+    let c = c.map(|v| v.max(0.0));
+    if ach <= 1.0 {
+        return c.map(|v| v.min(1.0));
     }
-    if k >= 1.0 {
-        return rgb.map(|c| c.clamp(0.0, 1.0)); // already in gamut: exact passthrough
-    }
-    rgb.map(|c| (l + k * (c - l)).clamp(0.0, 1.0))
+    let min = c[0].min(c[1]).min(c[2]);
+    let t = if ach - min < 1e-6 {
+        1.0
+    } else {
+        ((ach - 1.0) / (ach - min)).clamp(0.0, 1.0)
+    };
+    c.map(|v| (v / ach * (1.0 - t) + t).clamp(0.0, 1.0))
 }
 
 #[cfg(test)]
@@ -217,7 +236,64 @@ mod tests {
                 assert_eq!(rgb[a] > rgb[b], out[a] > out[b], "{rgb:?} -> {out:?}");
             }
         }
-        // In-gamut colours are untouched.
+        // In-gamut, moderately saturated colours are untouched.
         assert_eq!(gamut_compress([0.2, 0.5, 0.8]), [0.2, 0.5, 0.8]);
+    }
+
+    #[test]
+    fn gamut_compress_has_no_plateau_at_the_edge() {
+        // Walk a blue channel from inside the gamut to past the edge: each
+        // step must still change the output (no flat patch / slope break).
+        let mut prev = f32::MAX;
+        for i in 0..=11 {
+            let blue = 0.5 - 0.05 * i as f32; // 0.5 .. -0.05, distance 0..1.1
+            let out = gamut_compress([0.5, 0.5, blue]);
+            assert!(out[2] < prev, "step {i}: {} !< {prev}", out[2]);
+            prev = out[2];
+        }
+    }
+
+    #[test]
+    fn gamut_compress_keeps_a_saturated_blues_peak() {
+        let out = gamut_compress([0.011, -0.057, 1.0]);
+        assert_eq!(out[2], 1.0);
+        assert!(out[0] > 0.0 && out[1] >= 0.0 && out[0] > out[1], "{out:?}");
+        // Faint negatives in a lifted shadow must not collapse to black.
+        let out = gamut_compress([0.002, -0.003, 0.002]);
+        assert!(out[0] > 0.0 && out[2] > 0.0, "{out:?}");
+    }
+
+    #[test]
+    fn gamut_compress_renders_over_clip_as_neutral_white() {
+        assert_eq!(gamut_compress([1.8, 1.0, 1.4]), [1.0; 3]);
+        assert_eq!(gamut_compress([1.5, 1.5, 1.5]), [1.0; 3]);
+        // Near-clip magenta: desaturates toward white but keeps its hue order.
+        let out = gamut_compress([1.1, 0.1, 1.05]);
+        assert!(out[0] >= out[2] && out[2] > out[1], "{out:?}");
+        assert!(out[1] > 0.1 && out[1] < 0.6, "{out:?}");
+    }
+
+    #[test]
+    fn gain_follows_midtones_of_a_shouldered_preview() {
+        // Preview = a camera-style rolled-off render of the raw at gain G.
+        // Developing with the estimated gain must land within 1/3 stop of the
+        // preview over the preview's midtone pixels.
+        let raw: Vec<f32> = (0..4000)
+            .map(|i| 2f32.powf(-10.0 + 10.0 * (i as f32 + 0.5) / 4000.0))
+            .collect();
+        for g in [1.44f32, 4.0, 16.0] {
+            let preview: Vec<f32> = raw.iter().map(|&r| srgb_eotf(flat_curve(r, g))).collect();
+            let est = exposure_gain(&raw, &preview);
+            let mut errs: Vec<f32> = raw
+                .iter()
+                .zip(&preview)
+                .filter(|&(_, &p)| (0.05..0.5).contains(&p))
+                .map(|(&r, &p)| (srgb_eotf(flat_curve(r, est)) / p).log2())
+                .collect();
+            errs.sort_by(f32::total_cmp);
+            let med = errs[errs.len() / 2];
+            eprintln!("shouldered G={g}: est={est} midtone err={med:+.3} stops");
+            assert!(med.abs() <= 1.0 / 3.0, "G={g} est={est} err={med}");
+        }
     }
 }
