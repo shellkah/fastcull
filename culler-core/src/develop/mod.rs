@@ -21,7 +21,7 @@ use rayon::prelude::*;
 
 use crate::decode::{
     DecodeError, DecodedImage, MAX_DECODE_PIXELS, TargetSize, apply_orientation, decompress_scaled,
-    resize_rgba,
+    fit_dims, resize_rgba,
 };
 use bin::Levels;
 use colour::{Colour, ToneLut};
@@ -260,10 +260,7 @@ fn develop_bytes(
             };
             // Box in sensor orientation, as decode.rs's fit: never upscale.
             let (bx, by) = if rotates { (fh, fw) } else { (fw, fh) };
-            let (sw, sh) = (bw as f64, bh as f64);
-            let scale = (bx as f64 / sw).min(by as f64 / sh).min(1.0);
-            let tw = ((sw * scale).round() as u32).max(1);
-            let th = ((sh * scale).round() as u32).max(1);
+            let (tw, th) = fit_dims((bw as u32, bh as u32), (bx, by));
             resize_rgba(binned, tw, th)?
         }
         None => {

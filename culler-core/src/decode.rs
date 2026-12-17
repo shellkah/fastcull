@@ -167,6 +167,19 @@ pub(crate) fn resize_rgba(
     })
 }
 
+/// The one fit rule behind every display path (JPEG, camera preview, develop):
+/// `src` scaled to fit the box, aspect preserved, rounded, never upscaled, at
+/// least 1x1. The box is in the stored orientation: callers swap it themselves
+/// for 90/270 rotations.
+pub(crate) fn fit_dims((sw, sh): (u32, u32), (bw, bh): (u32, u32)) -> (u32, u32) {
+    let (sw, sh) = (sw as f64, sh as f64);
+    let scale = (bw as f64 / sw).min(bh as f64 / sh).min(1.0);
+    (
+        ((sw * scale).round() as u32).max(1),
+        ((sh * scale).round() as u32).max(1),
+    )
+}
+
 /// Largest denom in {8,4,2,1} whose 1/denom scaled dims still cover the
 /// `bw x bh` box (>= both sides); 1 if none does. Pure — extracted from
 /// `decode_fit` so the selection logic is unit-pinnable (the chosen denom
@@ -205,10 +218,7 @@ fn decode_fit(
     let denom = fit_denom(header.width, header.height, bw, bh);
 
     let decoded = decompress_scaled(data, denom)?;
-    let (sw, sh) = (decoded.w as f64, decoded.h as f64);
-    let scale = (bw as f64 / sw).min(bh as f64 / sh).min(1.0); // never upscale
-    let tw = ((sw * scale).round() as u32).max(1);
-    let th = ((sh * scale).round() as u32).max(1);
+    let (tw, th) = fit_dims((decoded.w, decoded.h), (bw as u32, bh as u32));
     resize_rgba(decoded, tw, th)
 }
 
@@ -322,10 +332,7 @@ fn fit_and_orient(
         TargetSize::Scaled(_) => return Err(DecodeError::Unsupported),
         TargetSize::Fit(fw, fh) => {
             let (bw, bh) = if rotates { (fh, fw) } else { (fw, fh) };
-            let (sw, sh) = (img.w as f64, img.h as f64);
-            let scale = (bw as f64 / sw).min(bh as f64 / sh).min(1.0);
-            let tw = ((sw * scale).round() as u32).max(1);
-            let th = ((sh * scale).round() as u32).max(1);
+            let (tw, th) = fit_dims((img.w, img.h), (bw, bh));
             resize_rgba(img, tw, th)?
         }
     };
