@@ -29,6 +29,7 @@ use colour::{Colour, ToneLut};
 
 pub mod bin;
 mod colour;
+mod header;
 pub mod look;
 
 /// Run `f`, turning a panic (rawler can panic on malformed files) into
@@ -187,10 +188,11 @@ fn orientation_of(decoder: &dyn Decoder, src: &RawSource, raw: &RawImage) -> u16
     })
 }
 
-/// Refuse a RAW that declares more than `MAX_DECODE_PIXELS` before its pixels are
-/// decoded. DNG: the raw IFD's own size tags (rawler's DNG decoder ignores
-/// `dummy` and would decode). Others: a `dummy` decode, which parses headers
-/// and reserves, but doesn't touch, the declared buffer.
+/// Second line of the decode bomb guard, after `header::check_declared_sizes`:
+/// the size rawler's decoder itself will use. DNG: the raw IFD's own size tags
+/// (rawler's DNG decoder ignores `dummy` and would decode). Others: a `dummy`
+/// decode, which parses headers but already reserves the declared buffer, so it
+/// is only safe for sizes the header pre-check has seen.
 fn check_declared_dims(decoder: &dyn Decoder, src: &RawSource) -> Result<(), DecodeError> {
     if let Some(ifd) = decoder.ifd(WellKnownIFD::Raw).map_err(rawler_error)? {
         let dim = |tag| {
@@ -216,6 +218,8 @@ fn develop_bytes(
     fit: Option<(u32, u32)>,
     xtrans: XTransFull,
 ) -> Result<(DecodedImage, (u32, u32)), DecodeError> {
+    // Declared sizes, from the header bytes alone, before rawler allocates for any.
+    header::check_declared_sizes(&data)?;
     let src = RawSource::new_from_shared_vec(data.clone());
     let decoder = rawler::get_decoder(&src).map_err(rawler_error)?;
     check_declared_dims(decoder.as_ref(), &src)?;
@@ -875,6 +879,93 @@ mod tests {
                 );
                 assert!(r.is_err(), "{}: unknown camera developed", name(&p));
             }
+            // Absurd declared size in the field rawler sizes its raw buffer from:
+            // refused from the header. Were the pre-check missing, rawler's own
+            // allocation of 400000 x 400000 samples would abort this process.
+            let mut huge = data.clone();
+            let field = patch_raw_size(&mut huge);
+            let (_dir, path) = write_temp(&format!("huge.{ext}"), &huge);
+            for target in [FIT, TargetSize::Full] {
+                let r = develop(&path, target).map(|_| ());
+                println!("{}: {field} -> {r:?}", name(&p));
+                assert!(
+                    matches!(&r, Err(DecodeError::Decode(m)) if m.contains("decode limit")),
+                    "{}: absurd {field} not refused: {r:?}",
+                    name(&p)
+                );
+            }
+        }
+    }
+
+    /// Patch the raw image size a sample declares to 400000 x 400000 (65535 x
+    /// 65535 where the field is 16-bit) in the header field rawler's decoder
+    /// sizes its buffer from; returns which field.
+    fn patch_raw_size(data: &mut [u8]) -> &'static str {
+        use rawler::formats::tiff::IFD;
+        use rawler::formats::tiff::reader::{GenericTiffReader, TiffReader};
+        use std::io::Cursor;
+
+        // Rewrite `tags` in the IFD at absolute `at` (big- or little-endian).
+        fn patch_ifd(data: &mut [u8], at: usize, big: bool, tags: [u16; 2]) -> usize {
+            let u16_at = |d: &[u8], i: usize| {
+                let b = [d[i], d[i + 1]];
+                if big {
+                    u16::from_be_bytes(b)
+                } else {
+                    u16::from_le_bytes(b)
+                }
+            };
+            let mut patched = 0;
+            for e in 0..u16_at(data, at) as usize {
+                let rec = at + 2 + e * 12;
+                if !tags.contains(&u16_at(data, rec)) {
+                    continue;
+                }
+                let typ = u16_at(data, rec + 2);
+                let v = &mut data[rec + 8..rec + 12];
+                match typ {
+                    3 if big => v[..2].copy_from_slice(&u16::MAX.to_be_bytes()),
+                    3 => v[..2].copy_from_slice(&u16::MAX.to_le_bytes()),
+                    4 if big => v.copy_from_slice(&400_000u32.to_be_bytes()),
+                    4 => v.copy_from_slice(&400_000u32.to_le_bytes()),
+                    t => panic!("size tag of type {t}"),
+                }
+                patched += 1;
+            }
+            patched
+        }
+
+        if data.starts_with(b"FUJIFILM") {
+            // The Fuji raw IFD's RawImageFullWidth/Height.
+            let base = u32::from_be_bytes(data[100..104].try_into().unwrap());
+            let root =
+                IFD::new_root_with_correction(&mut Cursor::new(&*data), 0, base, 0, 10, &[0xF000])
+                    .unwrap();
+            // rawler files the sub-IFD under its entry's type (13), not its tag.
+            let fuji = root
+                .sub_ifds()
+                .values()
+                .flatten()
+                .find(|ifd| ifd.get_entry(0xF001u16).is_some())
+                .unwrap();
+            let at = (fuji.base + fuji.offset) as usize;
+            let big = data[base as usize..].starts_with(b"MM");
+            assert_eq!(patch_ifd(data, at, big, [0xF001, 0xF002]), 2);
+            "RAF RawImageFullWidth/Height"
+        } else if data.get(4..8) == Some(b"ftyp".as_slice()) {
+            // CR3: the CMP1 box's frame width/height (u32 BE after 8 header bytes).
+            let at = data.windows(4).position(|w| w == b"CMP1").unwrap() + 4 + 8;
+            data[at..at + 4].copy_from_slice(&400_000u32.to_be_bytes());
+            data[at + 4..at + 8].copy_from_slice(&400_000u32.to_be_bytes());
+            "CR3 CMP1 f_width/f_height"
+        } else {
+            // NEF/ARW: the raw IFD (the one with a CFA pattern), ImageWidth/Length.
+            let big = data.starts_with(b"MM");
+            let tiff = GenericTiffReader::new(&mut Cursor::new(&*data), 0, 0, None, &[]).unwrap();
+            let raw = tiff.find_first_ifd_with_tag(0x828Eu16).unwrap();
+            let at = (raw.base + raw.offset) as usize;
+            assert_eq!(patch_ifd(data, at, big, [0x0100, 0x0101]), 2);
+            "raw IFD ImageWidth/ImageLength"
         }
     }
 
