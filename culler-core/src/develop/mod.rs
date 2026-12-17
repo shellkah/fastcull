@@ -16,7 +16,6 @@ use rawler::imgop::{Dim2, Point, Rect};
 use rawler::pixarray::PixF32;
 use rawler::rawimage::{RawImage, RawImageData, RawPhotometricInterpretation};
 use rawler::rawsource::RawSource;
-use rawler::tags::TiffCommonTag;
 use rawler::{CFA, RawlerError};
 use rayon::prelude::*;
 
@@ -189,23 +188,13 @@ fn orientation_of(decoder: &dyn Decoder, src: &RawSource, raw: &RawImage) -> u16
 }
 
 /// Second line of the decode bomb guard, after `header::check_declared_sizes`:
-/// the size rawler's decoder itself will use. DNG: the raw IFD's own size tags
-/// (rawler's DNG decoder ignores `dummy` and would decode). Others: a `dummy`
-/// decode, which parses headers but already reserves the declared buffer, so it
-/// is only safe for sizes the header pre-check has seen.
+/// the size rawler's decoder itself will use. DNG: the whole buffer for its raw
+/// IFD (rawler's DNG decoder ignores `dummy` and would decode). Others: a
+/// `dummy` decode, which parses headers but already reserves the declared
+/// buffer, so it is only safe for sizes the header pre-check has seen.
 fn check_declared_dims(decoder: &dyn Decoder, src: &RawSource) -> Result<(), DecodeError> {
     if let Some(ifd) = decoder.ifd(WellKnownIFD::Raw).map_err(rawler_error)? {
-        let dim = |tag| {
-            ifd.get_entry(tag)
-                .and_then(|e| e.value.get_usize(0).ok().flatten())
-        };
-        let (Some(w), Some(h)) = (
-            dim(TiffCommonTag::ImageWidth),
-            dim(TiffCommonTag::ImageLength),
-        ) else {
-            return Err(DecodeError::Decode("raw IFD without image size".into()));
-        };
-        return check_dims(w, h);
+        return header::check_plain_image(&ifd);
     }
     let probe = decoder
         .raw_image(src, &RawDecodeParams::default(), true)
@@ -218,9 +207,9 @@ fn develop_bytes(
     fit: Option<(u32, u32)>,
     xtrans: XTransFull,
 ) -> Result<(DecodedImage, (u32, u32)), DecodeError> {
-    // Declared sizes, from the header bytes alone, before rawler allocates for any.
-    header::check_declared_sizes(&data)?;
     let src = RawSource::new_from_shared_vec(data.clone());
+    // Declared sizes, from the header bytes alone, before rawler allocates for any.
+    header::check_declared_sizes(&src)?;
     let decoder = rawler::get_decoder(&src).map_err(rawler_error)?;
     check_declared_dims(decoder.as_ref(), &src)?;
 

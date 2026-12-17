@@ -7,10 +7,16 @@
 //! - TIFF-based (NEF, ARW, CR2, ORF, PEF, SRW, RW2, DNG, ...): every IFD rawler
 //!   parses (chain, SubIFDs, EXIF), checking ImageWidth x ImageLength,
 //!   TileWidth x TileLength, Panasonic's sensor size, Kodak's KDC size, and
-//!   for CR2/DNG the lossless-JPEG frame size of the raw strip.
-//! - RAF: the Fuji raw IFD (RawImageFullWidth x RawImageFullHeight) and the RAF
-//!   directory's RawImageFullSize.
-//! - CR3: every track's CMP1 frame size.
+//!   the lossless-JPEG frame size of every strip and tile CR2 or DNG decodes.
+//! - RAF: the main IFD (the embedded JPEG's TIFF, searched first for the raw
+//!   size) and the Fuji raw IFD (RawImageFullWidth x RawImageFullHeight), and
+//!   the RAF directory's RawImageFullSize.
+//! - CR3 (any BMFF, whatever its first box): every track's CMP1 frame size.
+//! - DNG, once rawler has picked its raw IFD: the whole buffer it reserves for
+//!   that IFD ([`check_plain_image`], samples per pixel and tile padding in).
+//!
+//! The TIFF next-IFD chains rawler follows are walked first: rawler follows a
+//! chain that loops back on itself forever, its memory growing.
 //!
 //! Parsing goes through rawler's own public parsers (the same structures
 //! `get_decoder` builds), reads only the file's bytes, and treats a header that
@@ -18,20 +24,30 @@
 
 use std::io::Cursor;
 
+use rawler::bits::Endian;
+use rawler::decoders::raf::{is_raf, parse_raf_format};
+use rawler::decoders::{ari::is_ari, mrw::is_mrw, qtk::is_qtk, x3f::is_x3f};
 use rawler::decompressors::ljpeg::LjpegDecompressor;
 use rawler::formats::bmff::Bmff;
+use rawler::formats::ciff::is_ciff;
 use rawler::formats::tiff::IFD;
 use rawler::formats::tiff::reader::{GenericTiffReader, TiffReader};
+use rawler::rawsource::RawSource;
 
 use super::check_dims;
-use crate::decode::DecodeError;
+use crate::decode::{DecodeError, MAX_DECODE_PIXELS};
 
 const IMAGE_WIDTH: u16 = 0x0100;
 const IMAGE_LENGTH: u16 = 0x0101;
+const BITS_PER_SAMPLE: u16 = 0x0102;
+const COMPRESSION: u16 = 0x0103;
+const PHOTOMETRIC: u16 = 0x0106;
 const STRIP_OFFSETS: u16 = 0x0111;
+const SAMPLES_PER_PIXEL: u16 = 0x0115;
 const PANA_OFFSETS: u16 = 0x0118;
 const TILE_WIDTH: u16 = 0x0142;
 const TILE_LENGTH: u16 = 0x0143;
+const TILE_OFFSETS: u16 = 0x0144;
 const CFA_PATTERN: u16 = 0x828E;
 const CR2_ID: u16 = 0xC5D8;
 /// Panasonic RW2: sensor width / height, in the raw IFD.
@@ -48,30 +64,43 @@ const FUJI_FULL_HEIGHT: u16 = 0xF002;
 const KODAK_IFD: u16 = 33424;
 /// RAF directory tag holding [height, width].
 const RAF_FULL_SIZE: u16 = 0x0100;
-/// Fixed RAF header positions of the Fuji raw IFD and the RAF directory.
-const RAF_FUJI_IFD_PTR: usize = 100;
+/// Fixed RAF header positions: the embedded JPEG (its TIFF starts 12 bytes
+/// in), the RAF directory and the Fuji raw IFD.
+const RAF_JPEG_PTR: usize = 84;
 const RAF_DIRECTORY_PTR: usize = 92;
-/// rawler refuses RAF directories with more entries.
-const RAF_MAX_ENTRIES: u32 = 4000;
+const RAF_FUJI_IFD_PTR: usize = 100;
+/// TIFF magic numbers `get_decoder`'s TIFF reader accepts (TIFF, Panasonic,
+/// Olympus x 2); RAF's TIFFs take only the first.
+const TIFF_MAGICS: &[u16] = &[42, 85, 21330, 20306];
 /// Deeper SubIFD nesting than any camera writes.
 const MAX_DEPTH: usize = 8;
+/// Longer next-IFD chains than any camera writes (2-4 in practice).
+const MAX_CHAIN: usize = 16;
+/// SOI, a one-component SOF3 and an SOS: the smallest lossless-JPEG strip.
+const MIN_LJPEG_BYTES: usize = 25;
 
-/// Reject `data` when its header declares an image larger than
-/// `MAX_DECODE_PIXELS`. Formats not listed in the module docs pass: rawler's
-/// `dummy` probe is their only check.
-pub(super) fn check_declared_sizes(data: &[u8]) -> Result<(), DecodeError> {
-    if data.starts_with(b"FUJIFILM") {
-        check_raf(data)
-    } else if data.get(4..8) == Some(b"ftyp".as_slice()) {
-        check_bmff(data)
-    } else if data.starts_with(b"II") || data.starts_with(b"MM") {
-        check_tiff(data)
-    } else {
-        Ok(())
+/// Reject a RAW whose header declares an image larger than
+/// `MAX_DECODE_PIXELS`, or a TIFF chain rawler would follow forever. Formats
+/// not listed in the module docs pass: rawler's `dummy` probe is their only
+/// check.
+pub(super) fn check_declared_sizes(src: &RawSource) -> Result<(), DecodeError> {
+    // `get_decoder`'s order: MRW, RAF, ARI, QTK, CIFF and X3F claim a file by
+    // its magic, and rawler tries its BMFF then its TIFF parser on the rest.
+    if is_mrw(src) {
+        return Ok(());
     }
+    if is_raf(src) {
+        return check_raf(src);
+    }
+    if is_ari(src) || is_qtk(src) || is_ciff(src) || is_x3f(src) {
+        return Ok(());
+    }
+    check_bmff(src.buf())?;
+    check_tiff(src.buf())
 }
 
 fn check_tiff(data: &[u8]) -> Result<(), DecodeError> {
+    check_ifd_chain(data, 0, TIFF_MAGICS)?;
     let Ok(tiff) = GenericTiffReader::new(&mut Cursor::new(data), 0, 0, None, &[KODAK_IFD]) else {
         return Ok(());
     };
@@ -80,35 +109,36 @@ fn check_tiff(data: &[u8]) -> Result<(), DecodeError> {
         .try_for_each(|ifd| check_ifd_tree(data, ifd, 0))
 }
 
-fn check_raf(data: &[u8]) -> Result<(), DecodeError> {
-    // The Fuji raw IFD: a TIFF at the offset stored in the RAF header.
-    if let Some(base) = be_u32(data, RAF_FUJI_IFD_PTR)
-        && let Ok(root) =
-            IFD::new_root_with_correction(&mut Cursor::new(data), 0, base, 0, 10, &[FUJI_IFD])
-    {
-        check_ifd_tree(data, &root, 0)?;
-    }
-    // The RAF directory: big-endian (tag u16, length u16, data) records.
-    let Some(dir) = be_u32(data, RAF_DIRECTORY_PTR) else {
-        return Ok(());
-    };
-    let mut at = dir as usize;
-    let Some(count) = be_u32(data, at).filter(|&n| n <= RAF_MAX_ENTRIES) else {
-        return Ok(());
-    };
-    at += 4;
-    for _ in 0..count {
-        let (Some(tag), Some(len)) = (be_u16(data, at), be_u16(data, at + 2)) else {
-            break;
-        };
-        at += 4;
-        if tag == RAF_FULL_SIZE
-            && len >= 4
-            && let (Some(h), Some(w)) = (be_u16(data, at), be_u16(data, at + 2))
-        {
-            check_dims(w as usize, h as usize)?;
+fn check_raf(src: &RawSource) -> Result<(), DecodeError> {
+    let data = src.buf();
+    // The main IFD: the TIFF in the embedded JPEG's EXIF. rawler's raw_image
+    // takes the first IFD holding the Fuji StripOffsets and searches this one
+    // before the Fuji IFD, so a raw size declared here is the one it uses.
+    if let Some(jpeg) = be_u32(data, RAF_JPEG_PTR) {
+        let base = jpeg.wrapping_add(12); // u32 arithmetic, as rawler's
+        check_ifd_chain(data, base, &TIFF_MAGICS[..1])?;
+        if let Ok(main) = IFD::new_root(&mut Cursor::new(data), base) {
+            check_ifd_tree(data, &main, 0)?;
         }
-        at += len as usize;
+    }
+    // The Fuji raw IFD: a TIFF at the offset stored in the RAF header.
+    if let Some(base) = be_u32(data, RAF_FUJI_IFD_PTR) {
+        check_ifd_chain(data, base, &TIFF_MAGICS[..1])?;
+        if let Ok(root) =
+            IFD::new_root_with_correction(&mut Cursor::new(data), 0, base, 0, 10, &[FUJI_IFD])
+        {
+            check_ifd_tree(data, &root, 0)?;
+        }
+    }
+    // The RAF directory, through rawler's own parser: a known tag's record
+    // advances by what rawler reads of it, not by its stated length.
+    if let Some(dir) = be_u32(data, RAF_DIRECTORY_PTR)
+        && let Ok(raf) = parse_raf_format(src, dir)
+        && let Some(size) = raf.get_entry(RAF_FULL_SIZE)
+    {
+        // [height, width]; rawler reads a missing value as 0.
+        let at = |i| size.value.get_usize(i).ok().flatten().unwrap_or(0);
+        check_dims(at(1), at(0))?;
     }
     Ok(())
 }
@@ -121,6 +151,40 @@ fn check_bmff(data: &[u8]) -> Result<(), DecodeError> {
         let craw = trak.mdia.minf.stbl.stsd.craw.as_ref();
         if let Some(cmp1) = craw.and_then(|craw| craw.cmp1.as_ref()) {
             check_dims(cmp1.f_width as usize, cmp1.f_height as usize)?;
+        }
+    }
+    Ok(())
+}
+
+/// Walk the next-IFD chain of the TIFF at `base` as rawler's readers do, IFD
+/// by IFD through rawler's own parser, and refuse a chain that loops or runs
+/// past `MAX_CHAIN` IFDs. Anything rawler can't parse ends the walk: rawler
+/// stops there too, with an error.
+fn check_ifd_chain(data: &[u8], base: u32, magics: &[u16]) -> Result<(), DecodeError> {
+    let at = base as usize;
+    let (endian, big) = match data.get(at..at.saturating_add(2)) {
+        Some(b"II") => (Endian::Little, false),
+        Some(b"MM") => (Endian::Big, true),
+        _ => return Ok(()),
+    };
+    if !read_u16(data, at + 2, big).is_some_and(|m| magics.contains(&m)) {
+        return Ok(());
+    }
+    let Some(mut next) = read_u32(data, at + 4, big) else {
+        return Ok(());
+    };
+    let mut seen = Vec::new();
+    let mut reader = Cursor::new(data);
+    while next != 0 {
+        if seen.contains(&next) || seen.len() == MAX_CHAIN {
+            return Err(DecodeError::Decode(format!(
+                "RAW header: the IFD chain loops or runs past {MAX_CHAIN} IFDs"
+            )));
+        }
+        seen.push(next);
+        match IFD::new(&mut reader, next, base, 0, endian, &[]) {
+            Ok(ifd) if !ifd.entries.is_empty() => next = ifd.next_ifd,
+            _ => return Ok(()),
         }
     }
     Ok(())
@@ -139,10 +203,7 @@ fn check_ifd_tree(data: &[u8], ifd: &IFD, depth: usize) -> Result<(), DecodeErro
 }
 
 fn check_ifd(data: &[u8], ifd: &IFD) -> Result<(), DecodeError> {
-    let value = |tag: u16| {
-        ifd.get_entry(tag)
-            .and_then(|e| e.value.get_usize(0).ok().flatten())
-    };
+    let value = |tag: u16| first_value(ifd, tag);
     let pair = |w: u16, h: u16| match (value(w), value(h)) {
         (Some(w), Some(h)) => check_dims(w, h),
         _ => Ok(()),
@@ -157,33 +218,121 @@ fn check_ifd(data: &[u8], ifd: &IFD) -> Result<(), DecodeError> {
     if ifd.get_entry(STRIP_OFFSETS).is_some() || ifd.get_entry(PANA_OFFSETS).is_some() {
         pair(PANA_WIDTH, PANA_LENGTH)?;
     }
-    // CR2 sizes its raw buffer from the strip's lossless-JPEG frame header
-    // (width x components x height), not from the IFD. It picks the raw IFD by
-    // these tags alone (whatever the Compression tag says), so check the same.
-    if ifd.get_entry(CR2_ID).is_some() || ifd.get_entry(CFA_PATTERN).is_some() {
-        let strip = value(STRIP_OFFSETS).and_then(|off| data.get(off..));
-        if let Some(strip) = strip.filter(|s| s.starts_with(&[0xFF, 0xD8]))
-            && let Ok(ljpeg) = LjpegDecompressor::new(strip)
-        {
-            check_dims(ljpeg.width(), ljpeg.height())?;
+    // CR2 sizes its raw buffer from the raw strip's lossless-JPEG frame header,
+    // not from the IFD, and picks that IFD by these tags alone (whatever the
+    // Compression tag says). DNG decodes each strip and tile into a buffer of
+    // its own frame's size.
+    if ifd.get_entry(CR2_ID).is_some() || ifd.get_entry(CFA_PATTERN).is_some() || lossless_jpeg(ifd)
+    {
+        check_ljpeg_pieces(data, ifd)?;
+    }
+    Ok(())
+}
+
+/// rawler's `plain_image_from_ifd` (DNG) decodes Compression 7 with its
+/// lossless-JPEG decoder unless the IFD is 8-bit YCbCr or BlackIsZero.
+fn lossless_jpeg(ifd: &IFD) -> bool {
+    let value = |tag: u16| first_value(ifd, tag);
+    let photometric = value(PHOTOMETRIC).unwrap_or(1);
+    value(COMPRESSION) == Some(7)
+        && !(value(BITS_PER_SAMPLE) == Some(8) && matches!(photometric, 1 | 6))
+}
+
+/// The lossless-JPEG frame (width x components x height) of every strip and
+/// tile, each against the decode limit and all together, as rawler decodes
+/// them side by side. A file can't hold more strips and tiles than it has
+/// room for, so a count past that is refused before any is parsed.
+fn check_ljpeg_pieces(data: &[u8], ifd: &IFD) -> Result<(), DecodeError> {
+    let offsets: Vec<usize> = [STRIP_OFFSETS, TILE_OFFSETS]
+        .into_iter()
+        .filter_map(|tag| ifd.get_entry(tag))
+        .flat_map(|e| (0..e.value.count()).filter_map(|i| e.value.get_usize(i).ok().flatten()))
+        .collect();
+    if offsets.len() > data.len() / MIN_LJPEG_BYTES {
+        return Err(DecodeError::Decode(format!(
+            "RAW header: {} strips and tiles can't fit in a {}-byte file",
+            offsets.len(),
+            data.len()
+        )));
+    }
+    let mut total = 0usize;
+    for off in offsets {
+        let piece = data.get(off..).filter(|p| p.starts_with(&[0xFF, 0xD8]));
+        let Some(ljpeg) = piece.and_then(|p| LjpegDecompressor::new(p).ok()) else {
+            continue;
+        };
+        check_dims(ljpeg.width(), ljpeg.height())?;
+        total += ljpeg.width() * ljpeg.height();
+        if total > MAX_DECODE_PIXELS {
+            return Err(DecodeError::Decode(format!(
+                "RAW strips and tiles exceed the decode limit ({MAX_DECODE_PIXELS} pixels) together"
+            )));
         }
     }
     Ok(())
 }
 
-fn be_u32(data: &[u8], at: usize) -> Option<u32> {
-    let b = data.get(at..at.checked_add(4)?)?;
-    Some(u32::from_be_bytes(b.try_into().ok()?))
+/// The buffer rawler's DNG decoder (`plain_image_from_ifd`) reserves for its
+/// raw IFD: width x samples per pixel by height, each rounded up to whole
+/// tiles when the IFD is tiled.
+pub(super) fn check_plain_image(ifd: &IFD) -> Result<(), DecodeError> {
+    let value = |tag: u16| first_value(ifd, tag);
+    let (Some(w), Some(h)) = (value(IMAGE_WIDTH), value(IMAGE_LENGTH)) else {
+        return Err(DecodeError::Decode("raw IFD without image size".into()));
+    };
+    let cpp = value(SAMPLES_PER_PIXEL).unwrap_or(1);
+    let tiled = ifd.get_entry(STRIP_OFFSETS).is_none() && ifd.get_entry(TILE_OFFSETS).is_some();
+    let round_up = |n: usize, tile: usize| n.div_ceil(tile).saturating_mul(tile);
+    let (w, h) = match (value(TILE_WIDTH), value(TILE_LENGTH)) {
+        (Some(tw), Some(th)) if tiled && tw > 0 && th > 0 => (round_up(w, tw), round_up(h, th)),
+        _ => (w, h),
+    };
+    check_dims(w.saturating_mul(cpp), h)
 }
 
-fn be_u16(data: &[u8], at: usize) -> Option<u16> {
-    let b = data.get(at..at.checked_add(2)?)?;
-    Some(u16::from_be_bytes(b.try_into().ok()?))
+fn first_value(ifd: &IFD, tag: u16) -> Option<usize> {
+    ifd.get_entry(tag)
+        .and_then(|e| e.value.get_usize(0).ok().flatten())
+}
+
+fn be_u32(data: &[u8], at: usize) -> Option<u32> {
+    read_u32(data, at, true)
+}
+
+fn read_u32(data: &[u8], at: usize, big: bool) -> Option<u32> {
+    let b = data.get(at..at.checked_add(4)?)?.try_into().ok()?;
+    Some(if big {
+        u32::from_be_bytes(b)
+    } else {
+        u32::from_le_bytes(b)
+    })
+}
+
+fn read_u16(data: &[u8], at: usize, big: bool) -> Option<u16> {
+    let b = data.get(at..at.checked_add(2)?)?.try_into().ok()?;
+    Some(if big {
+        u16::from_be_bytes(b)
+    } else {
+        u16::from_le_bytes(b)
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
+
+    fn check(data: &[u8]) -> Result<(), DecodeError> {
+        check_declared_sizes(&RawSource::new_from_slice(data))
+    }
+
+    fn rejected(data: &[u8]) -> bool {
+        match check(data) {
+            Err(DecodeError::Decode(m)) => m.contains("decode limit"),
+            _ => false,
+        }
+    }
 
     /// A TIFF entry: tag, type (3 SHORT, 4 LONG), one value. `u32::MAX` stands
     /// for the offset of the tail bytes; a type 2 (ASCII) entry is the tail.
@@ -231,11 +380,37 @@ mod tests {
         t
     }
 
-    fn rejected(data: &[u8]) -> bool {
-        match check_declared_sizes(data) {
-            Err(DecodeError::Decode(m)) => m.contains("decode limit"),
-            _ => false,
+    /// In `tiff_longs` values: `TAIL + k` is the offset of tail byte `k`.
+    const TAIL: u32 = 0x8000_0000;
+
+    /// A little-endian TIFF with one IFD of LONG entries of any number of
+    /// values (arrays follow the IFD), then `tail` bytes.
+    fn tiff_longs(entries: &[(u16, &[u32])], tail: &[u8]) -> Vec<u8> {
+        let mut entries = entries.to_vec();
+        entries.sort_by_key(|e| e.0);
+        let arrays_at = 8 + 2 + entries.len() * 12 + 4;
+        let arrays_len: usize = entries.iter().map(|e| e.1.len()).filter(|&n| n > 1).sum();
+        let tail_at = (arrays_at + 4 * arrays_len) as u32;
+        let fix = |v: u32| if v >= TAIL { tail_at + (v - TAIL) } else { v };
+        let mut t = b"II*\0".to_vec();
+        t.extend(8u32.to_le_bytes());
+        t.extend((entries.len() as u16).to_le_bytes());
+        let mut arrays = Vec::new();
+        for (tag, values) in &entries {
+            t.extend(tag.to_le_bytes());
+            t.extend(4u16.to_le_bytes());
+            t.extend((values.len() as u32).to_le_bytes());
+            if let [v] = values {
+                t.extend(fix(*v).to_le_bytes());
+            } else {
+                t.extend(((arrays_at + arrays.len()) as u32).to_le_bytes());
+                arrays.extend(values.iter().flat_map(|&v| fix(v).to_le_bytes()));
+            }
         }
+        t.extend(0u32.to_le_bytes());
+        t.extend(arrays);
+        t.extend(tail);
+        t
     }
 
     const MAKE_ONLY: &[E] = &[(0x010F, 2, 0)];
@@ -255,14 +430,14 @@ mod tests {
             &[(IMAGE_WIDTH, 4, 6000), (IMAGE_LENGTH, 4, 4000)],
             &[],
         );
-        assert!(check_declared_sizes(&fine).is_ok());
+        assert!(check(&fine).is_ok());
         // Exactly at the limit passes; one row over doesn't.
         let at = tiff(
             &[(IMAGE_WIDTH, 4, 20000), (IMAGE_LENGTH, 4, 15000)],
             &[],
             &[],
         );
-        assert!(check_declared_sizes(&at).is_ok());
+        assert!(check(&at).is_ok());
         let over = tiff(
             &[(IMAGE_WIDTH, 4, 20000), (IMAGE_LENGTH, 4, 15001)],
             &[],
@@ -288,7 +463,7 @@ mod tests {
         assert!(rejected(&tiff(rw2, &[], &[])));
         // ...but not in an IFD without image data (GPS-style tags 2/3).
         let gps = &[(PANA_WIDTH, 3, 65535), (PANA_LENGTH, 3, 65535)];
-        assert!(check_declared_sizes(&tiff(gps, &[], &[])).is_ok());
+        assert!(check(&tiff(gps, &[], &[])).is_ok());
         let kdc = &[(KDC_WIDTH, 4, 60_000), (KDC_LENGTH, 4, 60_000)];
         assert!(rejected(&tiff(kdc, &[], &[])));
     }
@@ -316,33 +491,159 @@ mod tests {
             tiff(ifd, &[], &ljpeg(w, h))
         };
         assert!(rejected(&raw(65535, 65535)));
-        assert!(check_declared_sizes(&raw(6000, 4000)).is_ok());
+        assert!(check(&raw(6000, 4000)).is_ok());
     }
 
-    /// A RAF: header pointers at 92 (directory) and 100 (Fuji raw IFD).
-    fn raf(full_size: Option<(u16, u16)>, fuji: Option<(u32, u32)>) -> Vec<u8> {
+    /// A DNG-style lossless-JPEG raw IFD (Compression 7, 16 bit, CFA) whose
+    /// image data is `pieces`, one frame each, as tiles or as strips.
+    fn ljpeg_dng(tiled: bool, pieces: &[(u16, u16)]) -> Vec<u8> {
+        let frames: Vec<Vec<u8>> = pieces.iter().map(|&(w, h)| ljpeg(w, h)).collect();
+        let offsets: Vec<u32> = frames
+            .iter()
+            .scan(TAIL, |at, f| {
+                Some(std::mem::replace(at, *at + f.len() as u32))
+            })
+            .collect();
+        let counts: Vec<u32> = frames.iter().map(|f| f.len() as u32).collect();
+        let (offsets_tag, counts_tag) = if tiled {
+            (TILE_OFFSETS, 0x0145)
+        } else {
+            (STRIP_OFFSETS, 0x0117)
+        };
+        let n = pieces.len() as u32;
+        tiff_longs(
+            &[
+                (0xC612, &[0x0104_0000]), // DNGVersion
+                (IMAGE_WIDTH, &[16 * n]),
+                (IMAGE_LENGTH, &[16]),
+                (BITS_PER_SAMPLE, &[16]),
+                (COMPRESSION, &[7]),
+                (PHOTOMETRIC, &[32803]),
+                (SAMPLES_PER_PIXEL, &[1]),
+                (TILE_WIDTH, &[16]),
+                (TILE_LENGTH, &[16]),
+                (offsets_tag, &offsets),
+                (counts_tag, &counts),
+            ],
+            &frames.concat(),
+        )
+    }
+
+    #[test]
+    fn dng_lossless_jpeg_every_strip_and_tile() {
+        for tiled in [true, false] {
+            // One absurd frame, after a sane one.
+            assert!(rejected(&ljpeg_dng(tiled, &[(16, 16), (65535, 65535)])));
+            // Each frame under the limit, together over it.
+            let halves = [(16000, 10000), (16000, 10000)];
+            assert!(rejected(&ljpeg_dng(tiled, &halves)));
+            assert!(check(&ljpeg_dng(tiled, &[(16, 16), (16, 16)])).is_ok());
+        }
+        // An 8-bit YCbCr Compression 7 IFD is a lossy JPEG to rawler: not checked here.
+        let mut lossy = ljpeg_dng(true, &[(65535, 65535)]);
+        let ifd = IFD::new_root(&mut Cursor::new(&lossy), 0).unwrap();
+        let bits_at = ifd.get_entry(BITS_PER_SAMPLE).unwrap().offset().unwrap();
+        let photometric_at = ifd.get_entry(PHOTOMETRIC).unwrap().offset().unwrap();
+        lossy[bits_at..bits_at + 4].copy_from_slice(&8u32.to_le_bytes());
+        lossy[photometric_at..photometric_at + 4].copy_from_slice(&6u32.to_le_bytes());
+        assert!(check(&lossy).is_ok());
+        // More strips and tiles than the file has room for.
+        let offsets = [8u32; 200];
+        let crowded = tiff_longs(&[(COMPRESSION, &[7]), (TILE_OFFSETS, &offsets)], &[]);
+        assert!(matches!(check(&crowded), Err(DecodeError::Decode(m)) if m.contains("can't fit")));
+    }
+
+    #[test]
+    fn dng_plain_image_buffer() {
+        let ifd = |entries: &[(u16, &[u32])]| {
+            IFD::new_root(&mut Cursor::new(tiff_longs(entries, &[])), 0).unwrap()
+        };
+        let size: [(u16, &[u32]); 2] = [(IMAGE_WIDTH, &[1000]), (IMAGE_LENGTH, &[1])];
+        assert!(check_plain_image(&ifd(&size)).is_ok());
+        // 1000 one-column tiles 300M rows long: 1000 x 300M samples.
+        let tiles = [
+            size[0],
+            size[1],
+            (TILE_WIDTH, &[1][..]),
+            (TILE_LENGTH, &[300_000_000][..]),
+            (TILE_OFFSETS, &[8][..]),
+        ];
+        assert!(matches!(check_plain_image(&ifd(&tiles)),
+            Err(DecodeError::Decode(m)) if m.contains("decode limit")));
+        // Strips are not rounded to tiles.
+        let strips = [
+            tiles[0],
+            tiles[1],
+            tiles[2],
+            tiles[3],
+            (STRIP_OFFSETS, &[8][..]),
+        ];
+        assert!(check_plain_image(&ifd(&strips)).is_ok());
+        // Samples per pixel multiply the buffer.
+        let at_limit: [(u16, &[u32]); 2] = [(IMAGE_WIDTH, &[20000]), (IMAGE_LENGTH, &[15000])];
+        assert!(check_plain_image(&ifd(&at_limit)).is_ok());
+        let rgb = [at_limit[0], at_limit[1], (SAMPLES_PER_PIXEL, &[3][..])];
+        assert!(matches!(check_plain_image(&ifd(&rgb)),
+            Err(DecodeError::Decode(m)) if m.contains("decode limit")));
+        let no_size: [(u16, &[u32]); 1] = [(SAMPLES_PER_PIXEL, &[1])];
+        assert!(check_plain_image(&ifd(&no_size)).is_err());
+    }
+
+    /// Append `bytes` to the RAF `r`, their offset stored at header position `ptr`.
+    fn put(r: &mut Vec<u8>, ptr: usize, bytes: &[u8]) {
+        let at = r.len() as u32;
+        r[ptr..ptr + 4].copy_from_slice(&at.to_be_bytes());
+        r.extend(bytes);
+    }
+
+    /// A RAF header, no pointers set.
+    fn raf_header() -> Vec<u8> {
         let mut r = b"FUJIFILMCCD-RAW 0201FF383501".to_vec();
         r.resize(160, 0);
+        r
+    }
+
+    /// A RAF directory: (tag, stated length, data) records.
+    fn raf_directory(records: &[(u16, u16, &[u8])]) -> Vec<u8> {
+        let mut d = (records.len() as u32).to_be_bytes().to_vec();
+        for &(tag, len, data) in records {
+            d.extend(tag.to_be_bytes());
+            d.extend(len.to_be_bytes());
+            d.extend(data);
+        }
+        d
+    }
+
+    fn hw(w: u16, h: u16) -> [u8; 4] {
+        let [h0, h1] = h.to_be_bytes();
+        let [w0, w1] = w.to_be_bytes();
+        [h0, h1, w0, w1]
+    }
+
+    /// A big-endian TIFF: one IFD of LONG entries.
+    fn mm_tiff(entries: &[(u16, u32)]) -> Vec<u8> {
+        let mut t = b"MM\0*".to_vec();
+        t.extend(8u32.to_be_bytes());
+        t.extend((entries.len() as u16).to_be_bytes());
+        for &(tag, v) in entries {
+            t.extend([tag.to_be_bytes(), 4u16.to_be_bytes()].concat());
+            t.extend(1u32.to_be_bytes());
+            t.extend(v.to_be_bytes());
+        }
+        t.extend(0u32.to_be_bytes());
+        t
+    }
+
+    /// A RAF: the directory's RawImageFullSize (pointer at 92) and the Fuji
+    /// raw IFD's full size (pointer at 100), each when given.
+    fn raf(full_size: Option<(u16, u16)>, fuji: Option<(u32, u32)>) -> Vec<u8> {
+        let mut r = raf_header();
         if let Some((w, h)) = full_size {
-            let dir = r.len() as u32;
-            r[92..96].copy_from_slice(&dir.to_be_bytes());
-            r.extend(1u32.to_be_bytes());
-            r.extend(RAF_FULL_SIZE.to_be_bytes());
-            r.extend(4u16.to_be_bytes());
-            r.extend(h.to_be_bytes());
-            r.extend(w.to_be_bytes());
+            put(&mut r, 92, &raf_directory(&[(RAF_FULL_SIZE, 4, &hw(w, h))]));
         }
         if let Some((w, h)) = fuji {
             // Big-endian TIFF: root IFD with 0xF000 -> sub-IFD with 0xF001/0xF002.
-            let base = r.len() as u32;
-            r[100..104].copy_from_slice(&base.to_be_bytes());
-            let mut t = b"MM\0*".to_vec();
-            t.extend(8u32.to_be_bytes());
-            t.extend(1u16.to_be_bytes());
-            t.extend([FUJI_IFD.to_be_bytes(), 4u16.to_be_bytes()].concat());
-            t.extend(1u32.to_be_bytes());
-            t.extend(26u32.to_be_bytes()); // sub-IFD, relative to `base`
-            t.extend(0u32.to_be_bytes());
+            let mut t = mm_tiff(&[(FUJI_IFD, 26)]); // sub-IFD, relative to the TIFF
             t.extend(2u16.to_be_bytes());
             for (tag, v) in [(FUJI_FULL_WIDTH, w), (FUJI_FULL_HEIGHT, h)] {
                 t.extend([tag.to_be_bytes(), 4u16.to_be_bytes()].concat());
@@ -350,8 +651,17 @@ mod tests {
                 t.extend(v.to_be_bytes());
             }
             t.extend(0u32.to_be_bytes());
-            r.extend(t);
+            put(&mut r, 100, &t);
         }
+        r
+    }
+
+    /// A RAF whose main IFD (the embedded JPEG's TIFF, pointer at 84 then 12
+    /// bytes in) holds the Fuji raw size and strip offset, as rawler reads them.
+    fn raf_main(w: u32, h: u32) -> Vec<u8> {
+        let mut r = raf_header();
+        let main = mm_tiff(&[(FUJI_FULL_WIDTH, w), (FUJI_FULL_HEIGHT, h), (0xF007, 0)]);
+        put(&mut r, 84, &[vec![0; 12], main].concat());
         r
     }
 
@@ -359,19 +669,146 @@ mod tests {
     fn raf_directory_and_fuji_ifd_sizes() {
         assert!(rejected(&raf(Some((60000, 60000)), None)));
         assert!(rejected(&raf(None, Some((400_000, 400_000)))));
-        assert!(check_declared_sizes(&raf(Some((6384, 4182)), Some((6384, 4182)))).is_ok());
+        assert!(check(&raf(Some((6384, 4182)), Some((6384, 4182)))).is_ok());
+    }
+
+    #[test]
+    fn raf_main_ifd_sizes() {
+        // rawler's raw_image finds 0xF007 in the main IFD first and sizes from it.
+        assert!(rejected(&raf_main(400_000, 400_000)));
+        assert!(check(&raf_main(6384, 4182)).is_ok());
+    }
+
+    #[test]
+    fn raf_directory_records_advance_as_rawler_reads_them() {
+        let full = hw(60000, 60000);
+        // A known [u16] tag with an odd stated length: rawler reads (and moves
+        // past) 2 values, 4 bytes, so the next record starts after those.
+        let crop: &[u8] = &[0, 0, 0, 0];
+        let known = raf_directory(&[(0x0110, 5, crop), (RAF_FULL_SIZE, 4, &full)]);
+        // An unknown tag: rawler skips its stated length.
+        let unknown = raf_directory(&[(0x9999, 3, &[0, 0, 0]), (RAF_FULL_SIZE, 4, &full)]);
+        for dir in [known, unknown] {
+            let mut r = raf_header();
+            put(&mut r, 92, &dir);
+            assert!(rejected(&r));
+        }
+    }
+
+    fn bmff_box(typ: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut b = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+        b.extend(typ);
+        b.extend(body);
+        b
+    }
+
+    /// The smallest CR3 rawler's BMFF parser accepts: one track whose CMP1
+    /// declares `w` x `h`, after a `free` box when `free_first`.
+    fn cr3(free_first: bool, w: u32, h: u32) -> Vec<u8> {
+        let cmp1 = [&[0u8; 8][..], &w.to_be_bytes(), &h.to_be_bytes(), &[0; 20]].concat();
+        let craw = [vec![0u8; 82], bmff_box(b"CMP1", &cmp1)].concat();
+        let stsd = [vec![0u8; 8], bmff_box(b"CRAW", &craw)].concat();
+        let stbl = [
+            bmff_box(b"stsd", &stsd),
+            bmff_box(b"stts", &[0; 8]),
+            bmff_box(b"stsc", &[0; 8]),
+            bmff_box(b"stsz", &[0; 12]),
+        ]
+        .concat();
+        let minf = [bmff_box(b"dinf", &[]), bmff_box(b"stbl", &stbl)].concat();
+        let mdia = [
+            bmff_box(b"mdhd", &[0; 22]),
+            bmff_box(b"hdlr", &[0; 4]),
+            bmff_box(b"minf", &minf),
+        ]
+        .concat();
+        let trak = [bmff_box(b"tkhd", &[0; 4]), bmff_box(b"mdia", &mdia)].concat();
+        let moov = [bmff_box(b"mvhd", &[0; 20]), bmff_box(b"trak", &trak)].concat();
+        let mut f = if free_first {
+            bmff_box(b"free", &[])
+        } else {
+            Vec::new()
+        };
+        f.extend(bmff_box(b"ftyp", b"crx \0\0\0\x01crx "));
+        f.extend(bmff_box(b"moov", &moov));
+        f.extend(bmff_box(b"mdat", &[]));
+        f
+    }
+
+    #[test]
+    fn cr3_frame_size_whatever_the_first_box() {
+        for free_first in [false, true] {
+            assert!(rejected(&cr3(free_first, 400_000, 400_000)));
+            assert!(check(&cr3(free_first, 6000, 4000)).is_ok());
+        }
+    }
+
+    /// The offset of IFD0's next-IFD pointer in a `tiff` with `n` IFD0 entries.
+    fn next_ptr(n: usize) -> usize {
+        8 + 2 + 12 * n
+    }
+
+    fn loops(data: &[u8]) -> bool {
+        let start = Instant::now();
+        let refused = matches!(check(data), Err(DecodeError::Decode(m)) if m.contains("IFD chain"));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            start.elapsed()
+        );
+        refused
+    }
+
+    #[test]
+    fn ifd_chains_that_loop_or_run_on() {
+        // IFD0 -> IFD0.
+        let mut one = tiff(MAKE_ONLY, &[], NIKON);
+        one[next_ptr(1)..next_ptr(1) + 4].copy_from_slice(&8u32.to_le_bytes());
+        assert!(loops(&one));
+        // IFD0 -> its sub-IFD -> IFD0.
+        let sub = &[(IMAGE_WIDTH, 4, 16), (IMAGE_LENGTH, 4, 16)];
+        let mut two = tiff(MAKE_ONLY, sub, NIKON);
+        let sub_at = next_ptr(2) + 4;
+        two[next_ptr(2)..sub_at].copy_from_slice(&(sub_at as u32).to_le_bytes());
+        let sub_next = sub_at + 2 + 12 * 2;
+        two[sub_next..sub_next + 4].copy_from_slice(&8u32.to_le_bytes());
+        assert!(loops(&two));
+        // n chained one-entry IFDs: up to MAX_CHAIN pass.
+        let chain = |n: usize| {
+            let mut t = b"II*\0".to_vec();
+            t.extend(8u32.to_le_bytes());
+            for i in 0..n {
+                let next = if i + 1 == n { 0 } else { 8 + 18 * (i + 1) };
+                t.extend(1u16.to_le_bytes());
+                t.extend([0xFE, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0]); // NewSubFileType
+                t.extend((next as u32).to_le_bytes());
+            }
+            t
+        };
+        assert!(check(&chain(MAX_CHAIN)).is_ok());
+        assert!(loops(&chain(MAX_CHAIN + 1)));
+        // A RAF's main IFD looping on itself.
+        let mut r = raf_main(6384, 4182);
+        let base = be_u32(&r, RAF_JPEG_PTR).unwrap() as usize + 12;
+        r[base + next_ptr(3)..base + next_ptr(3) + 4].copy_from_slice(&8u32.to_be_bytes());
+        assert!(loops(&r));
     }
 
     /// `develop` on these bytes fails on the declared size, for Fit and Full.
     fn develop_rejects(name: &str, bytes: &[u8]) {
+        develop_fails(name, bytes, "decode limit");
+    }
+
+    /// `develop` on these bytes fails with a message holding `why`.
+    fn develop_fails(name: &str, bytes: &[u8], why: &str) {
         use crate::decode::TargetSize;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
         std::fs::write(&path, bytes).unwrap();
         for target in [TargetSize::Fit(1600, 1000), TargetSize::Full] {
             match crate::develop::develop(&path, target).map(|_| ()) {
-                Err(DecodeError::Decode(m)) => assert!(m.contains("decode limit"), "{name}: {m}"),
-                other => panic!("{name}: expected a decode-limit error, got {other:?}"),
+                Err(DecodeError::Decode(m)) => assert!(m.contains(why), "{name}: {m}"),
+                other => panic!("{name}: expected a {why:?} error, got {other:?}"),
             }
         }
     }
@@ -389,6 +826,31 @@ mod tests {
         develop_rejects("huge.nef", &tiff(MAKE_ONLY, raw, NIKON));
         develop_rejects("huge.raf", &raf(Some((60000, 60000)), None));
         develop_rejects("huge-fuji-ifd.raf", &raf(None, Some((400_000, 400_000))));
+        develop_rejects("huge-main-ifd.raf", &raf_main(400_000, 400_000));
+        develop_rejects("huge.cr3", &cr3(true, 400_000, 400_000));
+        develop_rejects(
+            "huge-tile.dng",
+            &ljpeg_dng(true, &[(16, 16), (65535, 65535)]),
+        );
+        // A DNG whose raw IFD passes the header check, but whose tiles round its
+        // buffer up to 1000 x 300M: caught on rawler's own raw IFD.
+        let tiles = tiff_longs(
+            &[
+                (0xC612, &[0x0104_0000]), // DNGVersion
+                (IMAGE_WIDTH, &[1000]),
+                (IMAGE_LENGTH, &[1]),
+                (COMPRESSION, &[1]),
+                (TILE_WIDTH, &[1]),
+                (TILE_LENGTH, &[300_000_000]),
+                (TILE_OFFSETS, &[8]),
+            ],
+            &[],
+        );
+        assert!(check(&tiles).is_ok());
+        develop_rejects("huge-tiles.dng", &tiles);
+        let mut looping = tiff(MAKE_ONLY, &[], NIKON);
+        looping[next_ptr(1)..next_ptr(1) + 4].copy_from_slice(&8u32.to_le_bytes());
+        develop_fails("loop.nef", &looping, "IFD chain");
     }
 
     #[test]
@@ -399,8 +861,9 @@ mod tests {
             b"MM\0*\0\0\0\x08",
             b"FUJIFILM",
             b"\0\0\0\x18ftypcrx ",
+            b"\0\0\0\x08free",
         ] {
-            assert!(check_declared_sizes(data).is_ok());
+            assert!(check(data).is_ok());
         }
     }
 }
