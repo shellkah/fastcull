@@ -1218,6 +1218,7 @@ name = "culler-core"
 version = "0.1.0"
 dependencies = [
  "fast_image_resize",
+ "image",
  "kamadak-exif",
  "quick-xml 0.41.0",
  "rawler",

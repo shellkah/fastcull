@@ -28,3 +28,6 @@ rayon = "1"
 
 [dev-dependencies]
 tempfile = "3"
+# Only for `tests/make_synthetic_dng.rs`: rawler's DNG writer takes the preview as an
+# `image::DynamicImage`. Same version and features rawler already pulls in (no new crate).
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
