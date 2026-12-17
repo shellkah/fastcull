@@ -7,7 +7,8 @@
 //! - TIFF-based (NEF, ARW, CR2, ORF, PEF, SRW, RW2, DNG, ...): every IFD rawler
 //!   parses (chain, SubIFDs, EXIF), checking ImageWidth x ImageLength,
 //!   TileWidth x TileLength, Panasonic's sensor size, Kodak's KDC size, and
-//!   the lossless-JPEG frame size of every strip and tile CR2 or DNG decodes.
+//!   the lossless-JPEG frame size of the strip CR2 decodes and of every strip
+//!   and tile DNG decodes.
 //! - RAF: the main IFD (the embedded JPEG's TIFF, searched first for the raw
 //!   size) and the Fuji raw IFD (RawImageFullWidth x RawImageFullHeight), and
 //!   the RAF directory's RawImageFullSize.
@@ -15,8 +16,16 @@
 //! - DNG, once rawler has picked its raw IFD: the whole buffer it reserves for
 //!   that IFD ([`check_plain_image`], samples per pixel and tile padding in).
 //!
-//! The TIFF next-IFD chains rawler follows are walked first: rawler follows a
-//! chain that loops back on itself forever, its memory growing.
+//! The root next-IFD chains of the TIFFs checked here (`get_decoder`'s TIFF
+//! reader, RAF's main and Fuji IFDs) are walked first: rawler's TIFF reader
+//! follows a chain that loops back on itself forever, its memory growing. The
+//! TIFFs in a CR3's CMT1-4 boxes are not walked: rawler's BMFF parser, which
+//! this check runs too, reads them eagerly, and a loop there still hangs.
+//!
+//! rawler's lossless-JPEG header parser reads until it finds its markers, up
+//! to the end of what it is given. The check hands it one strip to the end of
+//! the file (CR2's) and strips and tiles cut to their byte counts, at most twice
+//! the file's length in all, so its work stays linear in the file's size.
 //!
 //! Parsing goes through rawler's own public parsers (the same structures
 //! `get_decoder` builds), reads only the file's bytes, and treats a header that
@@ -30,8 +39,8 @@ use rawler::decoders::{ari::is_ari, mrw::is_mrw, qtk::is_qtk, x3f::is_x3f};
 use rawler::decompressors::ljpeg::LjpegDecompressor;
 use rawler::formats::bmff::Bmff;
 use rawler::formats::ciff::is_ciff;
-use rawler::formats::tiff::IFD;
 use rawler::formats::tiff::reader::{GenericTiffReader, TiffReader};
+use rawler::formats::tiff::{Entry, IFD};
 use rawler::rawsource::RawSource;
 
 use super::check_dims;
@@ -44,10 +53,12 @@ const COMPRESSION: u16 = 0x0103;
 const PHOTOMETRIC: u16 = 0x0106;
 const STRIP_OFFSETS: u16 = 0x0111;
 const SAMPLES_PER_PIXEL: u16 = 0x0115;
+const STRIP_BYTE_COUNTS: u16 = 0x0117;
 const PANA_OFFSETS: u16 = 0x0118;
 const TILE_WIDTH: u16 = 0x0142;
 const TILE_LENGTH: u16 = 0x0143;
 const TILE_OFFSETS: u16 = 0x0144;
+const TILE_BYTE_COUNTS: u16 = 0x0145;
 const CFA_PATTERN: u16 = 0x828E;
 const CR2_ID: u16 = 0xC5D8;
 /// Panasonic RW2: sensor width / height, in the raw IFD.
@@ -84,63 +95,197 @@ const MIN_LJPEG_BYTES: usize = 25;
 /// not listed in the module docs pass: rawler's `dummy` probe is their only
 /// check.
 pub(super) fn check_declared_sizes(src: &RawSource) -> Result<(), DecodeError> {
-    // `get_decoder`'s order: MRW, RAF, ARI, QTK, CIFF and X3F claim a file by
-    // its magic, and rawler tries its BMFF then its TIFF parser on the rest.
-    if is_mrw(src) {
-        return Ok(());
-    }
-    if is_raf(src) {
-        return check_raf(src);
-    }
-    if is_ari(src) || is_qtk(src) || is_ciff(src) || is_x3f(src) {
-        return Ok(());
-    }
-    check_bmff(src.buf())?;
-    check_tiff(src.buf())
+    Walk::new(src.buf()).check(src)
 }
 
-fn check_tiff(data: &[u8]) -> Result<(), DecodeError> {
-    check_ifd_chain(data, 0, TIFF_MAGICS)?;
-    let Ok(tiff) = GenericTiffReader::new(&mut Cursor::new(data), 0, 0, None, &[KODAK_IFD]) else {
-        return Ok(());
-    };
-    tiff.chains()
-        .iter()
-        .try_for_each(|ifd| check_ifd_tree(data, ifd, 0))
+/// One header check over a file's bytes.
+struct Walk<'a> {
+    data: &'a [u8],
+    /// Bytes handed to rawler's lossless-JPEG header parser so far.
+    scanned: usize,
 }
 
-fn check_raf(src: &RawSource) -> Result<(), DecodeError> {
-    let data = src.buf();
-    // The main IFD: the TIFF in the embedded JPEG's EXIF. rawler's raw_image
-    // takes the first IFD holding the Fuji StripOffsets and searches this one
-    // before the Fuji IFD, so a raw size declared here is the one it uses.
-    if let Some(jpeg) = be_u32(data, RAF_JPEG_PTR) {
-        let base = jpeg.wrapping_add(12); // u32 arithmetic, as rawler's
-        check_ifd_chain(data, base, &TIFF_MAGICS[..1])?;
-        if let Ok(main) = IFD::new_root(&mut Cursor::new(data), base) {
-            check_ifd_tree(data, &main, 0)?;
+impl<'a> Walk<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Walk { data, scanned: 0 }
+    }
+
+    fn check(&mut self, src: &RawSource) -> Result<(), DecodeError> {
+        // `get_decoder`'s order: MRW, RAF, ARI, QTK, CIFF and X3F claim a file
+        // by its magic, and rawler tries its BMFF then its TIFF parser on the rest.
+        if is_mrw(src) {
+            return Ok(());
         }
+        if is_raf(src) {
+            return self.check_raf(src);
+        }
+        if is_ari(src) || is_qtk(src) || is_ciff(src) || is_x3f(src) {
+            return Ok(());
+        }
+        check_bmff(self.data)?;
+        self.check_tiff()
     }
-    // The Fuji raw IFD: a TIFF at the offset stored in the RAF header.
-    if let Some(base) = be_u32(data, RAF_FUJI_IFD_PTR) {
-        check_ifd_chain(data, base, &TIFF_MAGICS[..1])?;
-        if let Ok(root) =
-            IFD::new_root_with_correction(&mut Cursor::new(data), 0, base, 0, 10, &[FUJI_IFD])
+
+    fn check_tiff(&mut self) -> Result<(), DecodeError> {
+        let data = self.data;
+        check_ifd_chain(data, 0, TIFF_MAGICS)?;
+        let Ok(tiff) = GenericTiffReader::new(&mut Cursor::new(data), 0, 0, None, &[KODAK_IFD])
+        else {
+            return Ok(());
+        };
+        // CR2 sizes its raw buffer from the lossless-JPEG frame of one strip,
+        // not from the IFD: strip 0 of the first IFD with Cr2Id, else of the
+        // first with CFAPattern (whatever its Compression tag), read to the end
+        // of the file. This reader is the one CR2's decoder builds.
+        let raw = tiff
+            .find_first_ifd(CR2_ID)
+            .or_else(|| tiff.find_first_ifd(CFA_PATTERN));
+        if let Some(strip) = raw
+            .and_then(|ifd| first_value(ifd, STRIP_OFFSETS))
+            .and_then(|off| data.get(off..))
+            && let Some((w, h)) = self.ljpeg_frame(strip)
         {
-            check_ifd_tree(data, &root, 0)?;
+            check_dims(w, h)?;
         }
+        tiff.chains()
+            .iter()
+            .try_for_each(|ifd| self.check_ifd_tree(ifd, 0))
     }
-    // The RAF directory, through rawler's own parser: a known tag's record
-    // advances by what rawler reads of it, not by its stated length.
-    if let Some(dir) = be_u32(data, RAF_DIRECTORY_PTR)
-        && let Ok(raf) = parse_raf_format(src, dir)
-        && let Some(size) = raf.get_entry(RAF_FULL_SIZE)
-    {
-        // [height, width]; rawler reads a missing value as 0.
-        let at = |i| size.value.get_usize(i).ok().flatten().unwrap_or(0);
-        check_dims(at(1), at(0))?;
+
+    fn check_raf(&mut self, src: &RawSource) -> Result<(), DecodeError> {
+        let data = self.data;
+        // The main IFD: the TIFF in the embedded JPEG's EXIF. rawler's raw_image
+        // takes the first IFD holding the Fuji StripOffsets and searches this one
+        // before the Fuji IFD, so a raw size declared here is the one it uses.
+        if let Some(jpeg) = be_u32(data, RAF_JPEG_PTR) {
+            let base = jpeg.wrapping_add(12); // u32 arithmetic, as rawler's
+            check_ifd_chain(data, base, &TIFF_MAGICS[..1])?;
+            if let Ok(main) = IFD::new_root(&mut Cursor::new(data), base) {
+                self.check_ifd_tree(&main, 0)?;
+            }
+        }
+        // The Fuji raw IFD: a TIFF at the offset stored in the RAF header.
+        if let Some(base) = be_u32(data, RAF_FUJI_IFD_PTR) {
+            check_ifd_chain(data, base, &TIFF_MAGICS[..1])?;
+            if let Ok(root) =
+                IFD::new_root_with_correction(&mut Cursor::new(data), 0, base, 0, 10, &[FUJI_IFD])
+            {
+                self.check_ifd_tree(&root, 0)?;
+            }
+        }
+        // The RAF directory, through rawler's own parser: a known tag's record
+        // advances by what rawler reads of it, not by its stated length.
+        if let Some(dir) = be_u32(data, RAF_DIRECTORY_PTR)
+            && let Ok(raf) = parse_raf_format(src, dir)
+            && let Some(size) = raf.get_entry(RAF_FULL_SIZE)
+        {
+            // [height, width]; rawler reads a missing value as 0.
+            let at = |i| size.value.get_usize(i).ok().flatten().unwrap_or(0);
+            check_dims(at(1), at(0))?;
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// Check one IFD and every IFD below it.
+    fn check_ifd_tree(&mut self, ifd: &IFD, depth: usize) -> Result<(), DecodeError> {
+        if depth > MAX_DEPTH {
+            return Ok(());
+        }
+        self.check_ifd(ifd)?;
+        for sub in ifd.sub_ifds().values().flatten().chain(&ifd.chain) {
+            self.check_ifd_tree(sub, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn check_ifd(&mut self, ifd: &IFD) -> Result<(), DecodeError> {
+        let value = |tag: u16| first_value(ifd, tag);
+        let pair = |w: u16, h: u16| match (value(w), value(h)) {
+            (Some(w), Some(h)) => check_dims(w, h),
+            _ => Ok(()),
+        };
+        pair(IMAGE_WIDTH, IMAGE_LENGTH)?;
+        pair(TILE_WIDTH, TILE_LENGTH)?;
+        pair(FUJI_FULL_WIDTH, FUJI_FULL_HEIGHT)?;
+        if let (Some(w), Some(h)) = (value(KDC_WIDTH), value(KDC_LENGTH)) {
+            check_dims(w.saturating_add(80), h.saturating_add(70))?;
+        }
+        // Panasonic's tags 2/3 only mean a size in a raw IFD (one with strips).
+        if ifd.get_entry(STRIP_OFFSETS).is_some() || ifd.get_entry(PANA_OFFSETS).is_some() {
+            pair(PANA_WIDTH, PANA_LENGTH)?;
+        }
+        // DNG decodes each strip and tile into a buffer of its own frame's size.
+        if lossless_jpeg(ifd) {
+            self.check_ljpeg_pieces(ifd)?;
+        }
+        Ok(())
+    }
+
+    /// The lossless-JPEG frame (width x components x height) of every strip and
+    /// tile, each against the decode limit and all together, as rawler decodes
+    /// them side by side. Each piece is cut to its byte count, as rawler cuts
+    /// it. Pieces laid out in a file can't hold more bytes than the file, nor
+    /// outnumber what it has room for: past either, the IFD is refused.
+    fn check_ljpeg_pieces(&mut self, ifd: &IFD) -> Result<(), DecodeError> {
+        let pieces: Vec<(usize, usize)> = [
+            (STRIP_OFFSETS, STRIP_BYTE_COUNTS),
+            (TILE_OFFSETS, TILE_BYTE_COUNTS),
+        ]
+        .into_iter()
+        .filter_map(|(offsets, counts)| Some((ifd.get_entry(offsets)?, ifd.get_entry(counts)?)))
+        .flat_map(|(offsets, counts)| {
+            (0..offsets.value.count().min(counts.value.count())).filter_map(|i| {
+                let at = |e: &Entry| e.value.get_usize(i).ok().flatten();
+                Some((at(offsets)?, at(counts)?))
+            })
+        })
+        .collect();
+        let data = self.data;
+        if pieces.len() > data.len() / MIN_LJPEG_BYTES {
+            return Err(DecodeError::Decode(format!(
+                "RAW header: {} strips and tiles can't fit in a {}-byte file",
+                pieces.len(),
+                data.len()
+            )));
+        }
+        let mut total = 0usize;
+        for (off, len) in pieces {
+            // rawler can't read a piece past the end of the file either.
+            let Some(piece) = off.checked_add(len).and_then(|end| data.get(off..end)) else {
+                continue;
+            };
+            if !piece.starts_with(&[0xFF, 0xD8]) {
+                continue;
+            }
+            if self.scanned + piece.len() > 2 * data.len() {
+                return Err(DecodeError::Decode(
+                    "RAW header: lossless-JPEG strips and tiles overrun the file".into(),
+                ));
+            }
+            let Some((w, h)) = self.ljpeg_frame(piece) else {
+                continue;
+            };
+            check_dims(w, h)?;
+            total += w * h;
+            if total > MAX_DECODE_PIXELS {
+                return Err(DecodeError::Decode(format!(
+                    "RAW strips and tiles exceed the decode limit ({MAX_DECODE_PIXELS} pixels) together"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The frame size rawler's lossless-JPEG decoder reads from `piece`, when it
+    /// starts one. The parser may read all of `piece` looking for markers.
+    fn ljpeg_frame(&mut self, piece: &[u8]) -> Option<(usize, usize)> {
+        if !piece.starts_with(&[0xFF, 0xD8]) {
+            return None;
+        }
+        self.scanned += piece.len();
+        let ljpeg = LjpegDecompressor::new(piece).ok()?;
+        Some((ljpeg.width(), ljpeg.height()))
+    }
 }
 
 fn check_bmff(data: &[u8]) -> Result<(), DecodeError> {
@@ -190,45 +335,6 @@ fn check_ifd_chain(data: &[u8], base: u32, magics: &[u16]) -> Result<(), DecodeE
     Ok(())
 }
 
-/// Check one IFD and every IFD below it.
-fn check_ifd_tree(data: &[u8], ifd: &IFD, depth: usize) -> Result<(), DecodeError> {
-    if depth > MAX_DEPTH {
-        return Ok(());
-    }
-    check_ifd(data, ifd)?;
-    for sub in ifd.sub_ifds().values().flatten().chain(&ifd.chain) {
-        check_ifd_tree(data, sub, depth + 1)?;
-    }
-    Ok(())
-}
-
-fn check_ifd(data: &[u8], ifd: &IFD) -> Result<(), DecodeError> {
-    let value = |tag: u16| first_value(ifd, tag);
-    let pair = |w: u16, h: u16| match (value(w), value(h)) {
-        (Some(w), Some(h)) => check_dims(w, h),
-        _ => Ok(()),
-    };
-    pair(IMAGE_WIDTH, IMAGE_LENGTH)?;
-    pair(TILE_WIDTH, TILE_LENGTH)?;
-    pair(FUJI_FULL_WIDTH, FUJI_FULL_HEIGHT)?;
-    if let (Some(w), Some(h)) = (value(KDC_WIDTH), value(KDC_LENGTH)) {
-        check_dims(w.saturating_add(80), h.saturating_add(70))?;
-    }
-    // Panasonic's tags 2/3 only mean a size in a raw IFD (one with strips).
-    if ifd.get_entry(STRIP_OFFSETS).is_some() || ifd.get_entry(PANA_OFFSETS).is_some() {
-        pair(PANA_WIDTH, PANA_LENGTH)?;
-    }
-    // CR2 sizes its raw buffer from the raw strip's lossless-JPEG frame header,
-    // not from the IFD, and picks that IFD by these tags alone (whatever the
-    // Compression tag says). DNG decodes each strip and tile into a buffer of
-    // its own frame's size.
-    if ifd.get_entry(CR2_ID).is_some() || ifd.get_entry(CFA_PATTERN).is_some() || lossless_jpeg(ifd)
-    {
-        check_ljpeg_pieces(data, ifd)?;
-    }
-    Ok(())
-}
-
 /// rawler's `plain_image_from_ifd` (DNG) decodes Compression 7 with its
 /// lossless-JPEG decoder unless the IFD is 8-bit YCbCr or BlackIsZero.
 fn lossless_jpeg(ifd: &IFD) -> bool {
@@ -236,40 +342,6 @@ fn lossless_jpeg(ifd: &IFD) -> bool {
     let photometric = value(PHOTOMETRIC).unwrap_or(1);
     value(COMPRESSION) == Some(7)
         && !(value(BITS_PER_SAMPLE) == Some(8) && matches!(photometric, 1 | 6))
-}
-
-/// The lossless-JPEG frame (width x components x height) of every strip and
-/// tile, each against the decode limit and all together, as rawler decodes
-/// them side by side. A file can't hold more strips and tiles than it has
-/// room for, so a count past that is refused before any is parsed.
-fn check_ljpeg_pieces(data: &[u8], ifd: &IFD) -> Result<(), DecodeError> {
-    let offsets: Vec<usize> = [STRIP_OFFSETS, TILE_OFFSETS]
-        .into_iter()
-        .filter_map(|tag| ifd.get_entry(tag))
-        .flat_map(|e| (0..e.value.count()).filter_map(|i| e.value.get_usize(i).ok().flatten()))
-        .collect();
-    if offsets.len() > data.len() / MIN_LJPEG_BYTES {
-        return Err(DecodeError::Decode(format!(
-            "RAW header: {} strips and tiles can't fit in a {}-byte file",
-            offsets.len(),
-            data.len()
-        )));
-    }
-    let mut total = 0usize;
-    for off in offsets {
-        let piece = data.get(off..).filter(|p| p.starts_with(&[0xFF, 0xD8]));
-        let Some(ljpeg) = piece.and_then(|p| LjpegDecompressor::new(p).ok()) else {
-            continue;
-        };
-        check_dims(ljpeg.width(), ljpeg.height())?;
-        total += ljpeg.width() * ljpeg.height();
-        if total > MAX_DECODE_PIXELS {
-            return Err(DecodeError::Decode(format!(
-                "RAW strips and tiles exceed the decode limit ({MAX_DECODE_PIXELS} pixels) together"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// The buffer rawler's DNG decoder (`plain_image_from_ifd`) reserves for its
@@ -548,9 +620,67 @@ mod tests {
         lossy[photometric_at..photometric_at + 4].copy_from_slice(&6u32.to_le_bytes());
         assert!(check(&lossy).is_ok());
         // More strips and tiles than the file has room for.
-        let offsets = [8u32; 200];
-        let crowded = tiff_longs(&[(COMPRESSION, &[7]), (TILE_OFFSETS, &offsets)], &[]);
+        let crowded = tiff_longs(
+            &[
+                (COMPRESSION, &[7]),
+                (TILE_OFFSETS, &[8; 200]),
+                (TILE_BYTE_COUNTS, &[0; 200]),
+            ],
+            &[],
+        );
         assert!(matches!(check(&crowded), Err(DecodeError::Decode(m)) if m.contains("can't fit")));
+    }
+
+    /// The most strips (or tiles) a file of `len` bytes may list, each pointing
+    /// at one SOI followed by zeros to the end of the file, so that rawler's
+    /// lossless-JPEG parser reads from it to the end of the file looking for a
+    /// marker. `ifd` adds the other entries; `counts` (StripByteCounts or
+    /// TileByteCounts) gives each piece a byte count reaching the end of the file.
+    fn many_pieces(len: usize, ifd: &[(u16, &[u32])], pieces: u16, counts: Option<u16>) -> Vec<u8> {
+        let n = len / MIN_LJPEG_BYTES;
+        let entries = ifd.len() + 1 + usize::from(counts.is_some());
+        let tail = 8 + 2 + 12 * entries + 4 + 4 * n * (1 + usize::from(counts.is_some()));
+        let offsets = vec![TAIL; n];
+        let to_eof = vec![(len - tail) as u32; n];
+        let mut all = ifd.to_vec();
+        all.push((pieces, &offsets));
+        if let Some(counts) = counts {
+            all.push((counts, &to_eof));
+        }
+        let mut t = tiff_longs(&all, &[0xFF, 0xD8]);
+        assert_eq!(t.len(), tail + 2);
+        t.resize(len, 0);
+        t
+    }
+
+    /// Run the check on `data`, returning its result and the bytes it handed
+    /// rawler's lossless-JPEG parser.
+    fn scan(data: &[u8]) -> (Result<(), DecodeError>, usize) {
+        let mut walk = Walk::new(data);
+        let result = walk.check(&RawSource::new_from_slice(data));
+        (result, walk.scanned)
+    }
+
+    #[test]
+    fn lossless_jpeg_scan_stays_linear() {
+        let len = 128 * 1024;
+        // A CFA IFD listing len / 25 strips: CR2 reads strip 0 only, to the end
+        // of the file, and so does the check (once).
+        let cfa = many_pieces(len, &[(CFA_PATTERN, &[0x0201_0100])], STRIP_OFFSETS, None);
+        let (result, scanned) = scan(&cfa);
+        assert!(result.is_ok());
+        assert!(scanned <= len, "{scanned} bytes scanned");
+        // A lossless-JPEG IFD whose len / 25 tiles each run to the end of the
+        // file: refused once the tiles parsed overrun twice the file.
+        let dng = &[(COMPRESSION, &[7][..]), (BITS_PER_SAMPLE, &[16][..])];
+        for (pieces, counts) in [
+            (STRIP_OFFSETS, STRIP_BYTE_COUNTS),
+            (TILE_OFFSETS, TILE_BYTE_COUNTS),
+        ] {
+            let (result, scanned) = scan(&many_pieces(len, dng, pieces, Some(counts)));
+            assert!(matches!(result, Err(DecodeError::Decode(m)) if m.contains("overrun")));
+            assert!(scanned <= 2 * len, "{scanned} bytes scanned");
+        }
     }
 
     #[test]
