@@ -51,13 +51,18 @@ pub fn flat_curve(x: f32, gain: f32) -> f32 {
 }
 
 /// Linear multiplier mapping the raw's tones onto the embedded preview's.
-/// Both slices are pixel-aligned linear luma (raw: 1.0 = clip; preview: 0..1);
-/// if lengths differ the common prefix is used. Takes the median of the
+/// Both slices are linear luma (raw: 1.0 = clip; preview: 0..1) and must be on
+/// the same grid (same crop, orientation and size): the ratio is per pixel, so
+/// misaligned images give a wrong gain. Mismatched lengths are unusable and
+/// return `FALLBACK_GAIN`. Takes the median of the
 /// preview/raw ratio over pixels whose preview lies in the midtone band
 /// (`BAND_LO..=BAND_HI`, below `PREVIEW_CLIP`), clamped to `GAIN_MIN..=GAIN_MAX`.
 /// No pixels in the band -> `FALLBACK_GAIN`; band pixels but all-black raw ->
 /// `GAIN_MAX`.
 pub fn exposure_gain(raw_luma: &[f32], preview_luma_lin: &[f32]) -> f32 {
+    if raw_luma.len() != preview_luma_lin.len() {
+        return FALLBACK_GAIN;
+    }
     let mut in_band = 0usize;
     let mut ratios: Vec<f32> = Vec::new();
     for (&r, &p) in raw_luma.iter().zip(preview_luma_lin) {
@@ -212,6 +217,14 @@ mod tests {
         let third = 2f32.powf(1.0 / 3.0);
         eprintln!("normal gain = {g}");
         assert!((2.0 / third..=2.0 * third).contains(&g), "{g}");
+    }
+
+    #[test]
+    fn gain_with_mismatched_lengths_is_the_fallback() {
+        let raw = vec![0.1f32; 100];
+        let preview = vec![0.2f32; 99];
+        assert_eq!(exposure_gain(&raw, &preview), FALLBACK_GAIN);
+        assert_eq!(exposure_gain(&preview, &raw), FALLBACK_GAIN);
     }
 
     #[test]
