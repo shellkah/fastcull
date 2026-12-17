@@ -123,7 +123,7 @@ pub fn scan_report(dir: &Path) -> Result<(Vec<Shot>, Vec<PathBuf>), ScanError> {
                     // A previewable RAW-only stem (any rawler format) is a cullable shot,
                     // shown via its embedded JPEG. Capture/EXIF come from that JPEG.
                     Some(raw) if raw_ext_supported(&raw) => {
-                        let (capture, exif) = read_exif_data_raf(&raw);
+                        let (capture, exif) = read_exif_data_raw(&raw);
                         shots.push(Shot {
                             stem,
                             jpeg: None,
@@ -230,6 +230,55 @@ fn read_exif_data_raf(raf: &Path) -> (CaptureTime, Option<ExifSummary>) {
         Ok(exif) => capture_and_summary(&exif),
         Err(_) => (CaptureTime::default(), None),
     }
+}
+
+/// Capture time + `ExifSummary` for a RAW-only stem: RAF through its embedded
+/// JPEG, every other rawler format through rawler's EXIF block. Any failure
+/// degrades to default `CaptureTime` + `None`.
+fn read_exif_data_raw(raw: &Path) -> (CaptureTime, Option<ExifSummary>) {
+    let is_raf = raw
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("raf"));
+    if is_raf {
+        return read_exif_data_raf(raw);
+    }
+    let Ok(data) = std::fs::read(raw) else {
+        return (CaptureTime::default(), None);
+    };
+    match crate::develop::raw_exif(&data) {
+        Ok(exif) => rawler_capture_and_summary(&exif),
+        Err(_) => (CaptureTime::default(), None),
+    }
+}
+
+/// `capture_and_summary` for rawler's EXIF block (zero denominators are absent).
+fn rawler_capture_and_summary(e: &rawler::exif::Exif) -> (CaptureTime, Option<ExifSummary>) {
+    let subsec = e.sub_sec_time_original.as_deref().and_then(parse_subsec);
+    let ratio = |r: &rawler::formats::tiff::Rational| (r.d != 0).then_some((r.n, r.d));
+    let float = |r: &rawler::formats::tiff::Rational| ratio(r).map(|(n, d)| n as f32 / d as f32);
+    let exposure = e.exposure_time.as_ref().and_then(ratio);
+    let f_number = e.fnumber.as_ref().and_then(float);
+    let iso = e
+        .iso_speed_ratings
+        .map(u32::from)
+        .or(e.iso_speed)
+        .or(e.recommended_exposure_index);
+    let focal_length_mm = e.focal_length.as_ref().and_then(float);
+    let summary =
+        (exposure.is_some() || f_number.is_some() || iso.is_some() || focal_length_mm.is_some())
+            .then_some(ExifSummary {
+                exposure,
+                f_number,
+                iso,
+                focal_length_mm,
+            });
+    (
+        CaptureTime {
+            datetime: e.date_time_original.clone(),
+            subsec,
+        },
+        summary,
+    )
 }
 
 /// Capture time + `ExifSummary` from an already-parsed `Exif` (shared by the
@@ -1250,5 +1299,31 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[ignore = "needs FASTCULL_RAW_SAMPLES=<dir of CR3/NEF/ARW>"]
+    fn raw_only_samples_get_capture_time() {
+        let dir = std::env::var_os("FASTCULL_RAW_SAMPLES").expect("FASTCULL_RAW_SAMPLES");
+        let shots = scan(Path::new(&dir)).unwrap();
+        let mut seen = 0;
+        for s in shots.iter().filter(|s| s.jpeg.is_none()) {
+            let raw = s.raw.as_ref().unwrap();
+            let ext = raw
+                .extension()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            if ext == "raf" {
+                continue;
+            }
+            eprintln!("{raw:?}: {:?} {:?}", s.capture, s.exif);
+            assert!(s.capture.datetime.is_some(), "{raw:?}");
+            assert!(s.exif.is_some(), "{raw:?}");
+            seen += 1;
+        }
+        if seen == 0 {
+            eprintln!("no non-RAF RAW-only shots in {dir:?}: nothing checked");
+        }
     }
 }

@@ -411,6 +411,61 @@ fn camera_preview(data: &Arc<Vec<u8>>) -> Option<Preview> {
     })
 }
 
+/// A non-RAF RAW's embedded camera preview as straight RGBA8 (stored
+/// orientation) with the shot's EXIF orientation (1..=8, else 1). `Unsupported`
+/// for a file rawler doesn't recognise or one with no preview. Runs the header
+/// pre-check, then rawler, inside the panic boundary and the develop pool; the
+/// bytes are never mapped.
+pub(crate) fn camera_preview_rgba(data: &[u8]) -> Result<(DecodedImage, u16), DecodeError> {
+    guarded(|| {
+        pool().install(|| {
+            let src = RawSource::new_from_slice(data);
+            header::check_declared_sizes(&src)?;
+            let decoder = rawler::get_decoder(&src).map_err(rawler_error)?;
+            let img = decoder
+                .preview_image(&src, &RawDecodeParams::default())
+                .map_err(rawler_error)?
+                .ok_or(DecodeError::Unsupported)?;
+            let (w, h) = (img.width() as usize, img.height() as usize);
+            check_dims(w, h)?;
+            if w == 0 || h == 0 {
+                return Err(DecodeError::Decode("empty camera preview".into()));
+            }
+            let orientation = decoder
+                .raw_metadata(&src, &RawDecodeParams::default())
+                .ok()
+                .and_then(|md| md.exif.orientation)
+                .filter(|o| (1..=8).contains(o))
+                .unwrap_or(1);
+            let rgba = img.into_rgba8().into_raw();
+            Ok((
+                DecodedImage {
+                    w: w as u32,
+                    h: h as u32,
+                    rgba,
+                },
+                orientation,
+            ))
+        })
+    })
+}
+
+/// rawler's EXIF block for a RAW's bytes (header pre-check first), inside the
+/// panic boundary and the develop pool. Any failure is an `Err`.
+pub(crate) fn raw_exif(data: &[u8]) -> Result<rawler::exif::Exif, DecodeError> {
+    guarded(|| {
+        pool().install(|| {
+            let src = RawSource::new_from_slice(data);
+            header::check_declared_sizes(&src)?;
+            let decoder = rawler::get_decoder(&src).map_err(rawler_error)?;
+            let md = decoder
+                .raw_metadata(&src, &RawDecodeParams::default())
+                .map_err(rawler_error)?;
+            Ok(md.exif)
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

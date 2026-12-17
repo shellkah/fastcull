@@ -275,6 +275,10 @@ pub fn decode_with_source_dims(
         &data
     } else if let Some(slice) = crate::raw::embedded_jpeg(&data) {
         slice
+    } else if is_non_raf_raw(path) {
+        // Every other rawler format: its embedded camera preview, via rawler.
+        let (img, orientation) = crate::develop::camera_preview_rgba(&data)?;
+        return fit_and_orient(img, target, orientation);
     } else {
         return Err(DecodeError::Unsupported);
     };
@@ -298,6 +302,46 @@ pub fn decode_with_source_dims(
     Ok((DecodedImage { w, h, rgba }, source_dims))
 }
 
+/// Fit/orient a rawler camera preview (stored orientation, straight RGBA8):
+/// `Fit` resizes into the display box (swapped for 90/270 rotations; never
+/// upscales), then the EXIF orientation applies. The second value is the oriented
+/// full preview size, what `Full` returns. `Scaled` is JPEG-only: `Unsupported`.
+fn fit_and_orient(
+    img: DecodedImage,
+    target: TargetSize,
+    orientation: u16,
+) -> Result<(DecodedImage, (u32, u32)), DecodeError> {
+    let rotates = matches!(orientation, 5..=8);
+    let source_dims = if rotates {
+        (img.h, img.w)
+    } else {
+        (img.w, img.h)
+    };
+    let img = match target {
+        TargetSize::Full => img,
+        TargetSize::Scaled(_) => return Err(DecodeError::Unsupported),
+        TargetSize::Fit(fw, fh) => {
+            let (bw, bh) = if rotates { (fh, fw) } else { (fw, fh) };
+            let (sw, sh) = (img.w as f64, img.h as f64);
+            let scale = (bw as f64 / sw).min(bh as f64 / sh).min(1.0);
+            let tw = ((sw * scale).round() as u32).max(1);
+            let th = ((sh * scale).round() as u32).max(1);
+            resize_rgba(img, tw, th)?
+        }
+    };
+    let (rgba, w, h) = apply_orientation(img.rgba, img.w, img.h, orientation);
+    Ok((DecodedImage { w, h, rgba }, source_dims))
+}
+
+/// True for a previewable RAW that is not a Fuji RAF (RAF keeps its zero-copy
+/// embedded-JPEG path).
+fn is_non_raf_raw(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|e| e != "raf" && crate::raw::preview_supported(&e))
+}
+
 /// True if `data` starts with the JPEG SOI + marker magic (FF D8 FF).
 fn is_jpeg(data: &[u8]) -> bool {
     data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
@@ -308,12 +352,16 @@ fn is_jpeg(data: &[u8]) -> bool {
 /// live inside the embedded JPEG (kamadak-exif can't parse the RAF container),
 /// so extract that first. Returns `None` if absent, unreadable, or undecodable.
 pub fn embedded_thumbnail(path: &Path) -> Option<DecodedImage> {
-    let is_raw_preview = path
+    // Only RAF carries a JPEG with a thumbnail we can reach without rawler; other
+    // RAWs return `None` (without reading the file): the full decode fills the tile.
+    let ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-        .is_some_and(crate::raw::preview_supported);
+        .map(|e| e.to_ascii_lowercase());
+    if is_non_raf_raw(path) {
+        return None;
+    }
+    let is_raw_preview = ext.as_deref().is_some_and(crate::raw::preview_supported);
 
     if is_raw_preview {
         // RAF: read the file, pull the embedded JPEG, read its EXIF from memory.
@@ -1172,5 +1220,71 @@ mod tests {
         if let Err(DecodeError::Decode(msg)) = result {
             assert!(msg.contains("decode limit"), "guard should fire: {msg}");
         }
+    }
+
+    // ---- camera previews of non-RAF RAWs ----
+
+    fn sample_raws(skip_raf: bool) -> Vec<std::path::PathBuf> {
+        let Some(dir) = std::env::var_os("FASTCULL_RAW_SAMPLES") else {
+            eprintln!("FASTCULL_RAW_SAMPLES is unset: no samples");
+            return Vec::new();
+        };
+        let mut v: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                let e = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                crate::raw::preview_supported(&e) && !(skip_raf && e == "raf")
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    #[ignore = "needs FASTCULL_RAW_SAMPLES=<dir of CR3/NEF/ARW>"]
+    fn decode_preview_for_each_sample_format() {
+        for p in sample_raws(true) {
+            let t = std::time::Instant::now();
+            let (fit, dims) = decode_with_source_dims(&p, TargetSize::Fit(1600, 1000))
+                .unwrap_or_else(|e| panic!("{p:?}: {e:?}"));
+            let fit_ms = t.elapsed().as_millis();
+            let t = std::time::Instant::now();
+            let full = decode(&p, TargetSize::Full).unwrap();
+            let full_ms = t.elapsed().as_millis();
+            eprintln!(
+                "{p:?}: fit {}x{} in {fit_ms} ms, full {}x{} in {full_ms} ms, source dims {dims:?}",
+                fit.w, fit.h, full.w, full.h
+            );
+            assert_eq!(dims, (full.w, full.h), "{p:?}");
+            assert!(fit.w <= 1600 && fit.h <= 1000, "{p:?}");
+            let (a, b) = (fit.w as f64 / fit.h as f64, full.w as f64 / full.h as f64);
+            assert!((a - b).abs() < 0.01, "{p:?}: aspect {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn rawler_preview_fit_swaps_the_box_for_rotated_orientations() {
+        // A 400x200 stored preview, orientation 6 (rotate 90): the displayed
+        // image is 200x400, so a 100x300 box fits it at 100x200.
+        let img = DecodedImage {
+            w: 400,
+            h: 200,
+            rgba: vec![255; 400 * 200 * 4],
+        };
+        let (out, dims) = fit_and_orient(img, TargetSize::Fit(100, 300), 6).unwrap();
+        assert_eq!(dims, (200, 400));
+        assert_eq!((out.w, out.h), (100, 200));
+        let img = DecodedImage {
+            w: 400,
+            h: 200,
+            rgba: vec![255; 400 * 200 * 4],
+        };
+        let (out, dims) = fit_and_orient(img, TargetSize::Full, 1).unwrap();
+        assert_eq!((dims, (out.w, out.h)), ((400, 200), (400, 200)));
     }
 }
