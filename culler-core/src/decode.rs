@@ -13,7 +13,7 @@ use std::path::Path;
 /// would crash the Phase 6 GUI worker thread. 300 MP is comfortably above any
 /// real camera sensor (current high-end sensors top out well under 200 MP)
 /// and far below allocation-abort territory (300M * 4 bytes = 1.2 GB).
-const MAX_DECODE_PIXELS: usize = 300_000_000;
+pub(crate) const MAX_DECODE_PIXELS: usize = 300_000_000;
 
 /// Target decode size. `Scaled(n)` = 1/n via turbojpeg native scaled decode (n in {1,2,4,8}).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,7 +41,12 @@ pub enum DecodeError {
 /// Reorient a straight-RGBA8 buffer per an EXIF Orientation code (1..=8).
 /// Pure: no I/O, no external deps. Codes 5/6/7/8 (90/270 rotations + diagonal
 /// flips) swap width and height. Unknown/absent orientation (0 or >8) = identity.
-fn apply_orientation(rgba: Vec<u8>, w: u32, h: u32, orientation: u16) -> (Vec<u8>, u32, u32) {
+pub(crate) fn apply_orientation(
+    rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    orientation: u16,
+) -> (Vec<u8>, u32, u32) {
     if orientation <= 1 || orientation > 8 {
         return (rgba, w, h);
     }
@@ -87,7 +92,7 @@ fn scaled_dim(dim: usize, denom: u8) -> usize {
 /// SUPPLIED output dimensions, and `Decompressor::decompress` passes our
 /// `Image` dims straight through — so allocating the buffer at the TJSCALED
 /// 1/denom dimensions selects exactly the native 1/denom DCT-scaled decode.
-fn decompress_scaled(jpeg: &[u8], denom: u8) -> Result<DecodedImage, DecodeError> {
+pub(crate) fn decompress_scaled(jpeg: &[u8], denom: u8) -> Result<DecodedImage, DecodeError> {
     debug_assert!(
         matches!(denom, 1 | 2 | 4 | 8),
         "decompress_scaled denom must be one of {{1,2,4,8}} (0 would panic scaled_dim's div_ceil; \
@@ -133,7 +138,11 @@ fn decompress_scaled(jpeg: &[u8], denom: u8) -> Result<DecodedImage, DecodeError
 }
 
 /// Aspect-preserving SIMD downscale of a straight-RGBA8 buffer. No-op if already the target size.
-fn resize_rgba(src: DecodedImage, tw: u32, th: u32) -> Result<DecodedImage, DecodeError> {
+pub(crate) fn resize_rgba(
+    src: DecodedImage,
+    tw: u32,
+    th: u32,
+) -> Result<DecodedImage, DecodeError> {
     use fast_image_resize::images::Image;
     use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
