@@ -2,6 +2,8 @@
 //! camera's embedded preview, and soft gamut compression. Pure maths — all the
 //! tuning constants live here (spec §6.9).
 
+use super::colour::{luma, srgb_eotf};
+
 /// Strength of the shadow lift added on top of the Reinhard + sRGB base.
 pub const SHADOW_LIFT: f32 = 0.4;
 /// Bounds for the preview-matching gain (-1 stop .. +6 stops).
@@ -81,6 +83,58 @@ pub fn exposure_gain(raw_luma: &[f32], preview_luma_lin: &[f32]) -> f32 {
     }
     ratios.sort_by(f32::total_cmp);
     ratios[ratios.len() / 2].clamp(GAIN_MIN, GAIN_MAX)
+}
+
+/// How far [`rendered_gain`] may move the linear match, either way: one stop.
+const RENDER_SPAN: f32 = 2.0;
+/// Bisection steps of [`rendered_gain`]: two stops narrowed to ~1/2000 stop.
+const RENDER_STEPS: usize = 12;
+
+/// Refine the linear midtone match `gain` (from [`exposure_gain`]) so that the
+/// *rendered* midtones match the preview's: the gain at which the median
+/// rendered/preview luma ratio over the preview's midtone cells is 1, each
+/// channel of `raw_rgb` (linear sRGB, 1.0 = clip) going through
+/// [`flat_curve`] as the develop renders it. A linear match is not enough for
+/// saturated light: its brightest channel sits high on the curve's shoulder,
+/// so it renders darker than its luma says (spec §9, blue stage light). The
+/// search stays within `RENDER_SPAN` of `gain` (and `GAIN_MIN..=GAIN_MAX`): a
+/// scene the curve can't match (a pure blue never renders above luma 0.072)
+/// moves it a stop at most. Same grid precondition as `exposure_gain`;
+/// mismatched lengths or no midtone cell return `gain`.
+pub fn rendered_gain(raw_rgb: &[[f32; 3]], preview_luma_lin: &[f32], gain: f32) -> f32 {
+    if raw_rgb.len() != preview_luma_lin.len() {
+        return gain;
+    }
+    let cells: Vec<([f32; 3], f32)> = raw_rgb
+        .iter()
+        .zip(preview_luma_lin)
+        .filter(|&(&r, &p)| (BAND_LO..=BAND_HI).contains(&p) && p < PREVIEW_CLIP && luma(r) > 0.0)
+        .map(|(&r, &p)| (r, p))
+        .collect();
+    if cells.is_empty() {
+        return gain;
+    }
+    // The median of log2(rendered / preview) at gain `g`; it rises with `g`,
+    // as `flat_curve` does for every input.
+    let error = |g: f32| -> f32 {
+        let mut errs: Vec<f32> = cells
+            .iter()
+            .map(|&(r, p)| (luma(r.map(|c| srgb_eotf(flat_curve(c, g)))) / p).log2())
+            .collect();
+        let mid = errs.len() / 2;
+        *errs.select_nth_unstable_by(mid, f32::total_cmp).1
+    };
+    let mut lo = (gain / RENDER_SPAN).max(GAIN_MIN).ln();
+    let mut hi = (gain * RENDER_SPAN).min(GAIN_MAX).ln();
+    for _ in 0..RENDER_STEPS {
+        let mid = 0.5 * (lo + hi);
+        if error(mid.exp()) < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (0.5 * (lo + hi)).exp()
 }
 
 /// ACES-RGC compression of one distance `d` (0 = on the achromatic axis,
@@ -284,6 +338,84 @@ mod tests {
         let out = gamut_compress([1.1, 0.1, 1.05]);
         assert!(out[0] >= out[2] && out[2] > out[1], "{out:?}");
         assert!(out[1] > 0.1 && out[1] < 0.6, "{out:?}");
+    }
+
+    /// Median rendered/preview luma error, in stops, over every cell: each
+    /// channel through the flat curve at gain `g`.
+    fn rendered_error(raw: &[[f32; 3]], preview: &[f32], g: f32) -> f32 {
+        let mut errs: Vec<f32> = raw
+            .iter()
+            .zip(preview)
+            .map(|(r, &p)| (luma(r.map(|c| srgb_eotf(flat_curve(c, g)))) / p).log2())
+            .collect();
+        errs.sort_by(f32::total_cmp);
+        errs[errs.len() / 2]
+    }
+
+    /// Saturated blue stage light at a range of levels; the camera renders its
+    /// luma `g` times brighter, linearly.
+    fn blue_stage(g: f32) -> (Vec<[f32; 3]>, Vec<f32>) {
+        let raw: Vec<[f32; 3]> = (0..200)
+            .map(|i| {
+                let k = 2f32.powf(-2.0 * i as f32 / 200.0);
+                [0.004 * k, 0.03 * k, 0.6 * k]
+            })
+            .collect();
+        let preview = raw.iter().map(|&c| luma(c) * g).collect();
+        (raw, preview)
+    }
+
+    #[test]
+    fn rendered_gain_brings_saturated_light_to_the_preview() {
+        let g = 4.0;
+        let (raw, preview) = blue_stage(g);
+        let luma_raw: Vec<f32> = raw.iter().map(|&c| luma(c)).collect();
+        let linear = exposure_gain(&luma_raw, &preview);
+        assert!((linear - g).abs() < 1e-3, "{linear}");
+        // The linear match renders the blue's brightest channel on the
+        // shoulder: well short of the preview.
+        let before = rendered_error(&raw, &preview, linear);
+        assert!(before < -0.2, "{before}");
+        let rendered = rendered_gain(&raw, &preview, linear);
+        let after = rendered_error(&raw, &preview, rendered);
+        eprintln!("blue stage: gain {linear} -> {rendered}, error {before:+.3} -> {after:+.3}");
+        assert!(
+            rendered > linear && after.abs() < 0.02,
+            "{rendered}: {after}"
+        );
+    }
+
+    #[test]
+    fn rendered_gain_keeps_a_grey_midtone_match() {
+        // Mid-grey, where the curve is neutral: the linear match already renders right.
+        let raw = vec![[0.045f32; 3]; 50];
+        let preview = vec![0.18f32; 50];
+        let rendered = rendered_gain(&raw, &preview, 4.0);
+        assert!((rendered / 4.0).log2().abs() < 0.05, "{rendered}");
+    }
+
+    #[test]
+    fn rendered_gain_moves_at_most_a_stop() {
+        // Pure blue never renders above luma 0.0722: the preview's 0.3 is out
+        // of reach, and the search stops at its bound.
+        let raw = vec![[0.0f32, 0.0, 0.2]; 50];
+        let preview = vec![0.3f32; 50];
+        let up = rendered_gain(&raw, &preview, 4.0);
+        assert!((up / 8.0 - 1.0).abs() < 1e-3, "{up}");
+        assert!(rendered_gain(&raw, &preview, GAIN_MAX) <= GAIN_MAX);
+        // ...and the other way, a preview far darker than any render.
+        let grey = vec![[0.5f32; 3]; 50];
+        let dark = vec![0.06f32; 50];
+        let down = rendered_gain(&grey, &dark, 4.0);
+        assert!((down / 2.0 - 1.0).abs() < 1e-3, "{down}");
+    }
+
+    #[test]
+    fn rendered_gain_without_midtones_keeps_the_gain() {
+        let raw = vec![[0.1f32; 3]; 10];
+        assert_eq!(rendered_gain(&raw, &[0.9; 10], 3.0), 3.0);
+        assert_eq!(rendered_gain(&raw, &[0.2; 9], 3.0), 3.0);
+        assert_eq!(rendered_gain(&[[0.0; 3]; 10], &[0.2; 10], 3.0), 3.0);
     }
 
     #[test]

@@ -383,18 +383,22 @@ fn encode_rgba(pixels: impl IndexedParallelIterator<Item = [f32; 3]>, lut: &Tone
 /// Long side of the grid the binned develop and the camera preview are compared on.
 const GAIN_GRID: usize = 96;
 
-/// The gain that brings the develop's midtones to the camera preview's
-/// (`look::exposure_gain`), both resampled onto one coarse grid over their whole
-/// frame, in sensor orientation (cameras store the preview unrotated, like the
-/// sensor data). Without a preview: `look::FALLBACK_GAIN`.
+/// The gain that brings the develop's midtones to the camera preview's: matched
+/// in linear light (`look::exposure_gain`), then as rendered through the tone
+/// curve (`look::rendered_gain`). Both images are resampled onto one coarse
+/// grid over their whole frame, in sensor orientation (cameras store the
+/// preview unrotated, like the sensor data). Without a preview:
+/// `look::FALLBACK_GAIN`.
 fn exposure_gain(lin: &[f32], (bw, bh): (usize, usize), preview: Option<&Preview>) -> f32 {
     let Some(p) = preview else {
         return look::FALLBACK_GAIN;
     };
-    let (gw, gh) = gain_grid((bw, bh), (p.w, p.h));
-    let raw_luma = colour::linear_luma_grid(lin, bw, bh, (gw, gh));
-    let preview_luma = colour::srgb8_luma_grid(&p.px, p.channels, p.w, p.h, (gw, gh));
-    look::exposure_gain(&raw_luma, &preview_luma)
+    let grid = gain_grid((bw, bh), (p.w, p.h));
+    let raw = colour::linear_rgb_grid(lin, bw, bh, grid);
+    let raw_luma: Vec<f32> = raw.iter().map(|&c| colour::luma(c)).collect();
+    let preview_luma = colour::srgb8_luma_grid(&p.px, p.channels, p.w, p.h, grid);
+    let gain = look::exposure_gain(&raw_luma, &preview_luma);
+    look::rendered_gain(&raw, &preview_luma, gain)
 }
 
 /// Grid of at most `GAIN_GRID` cells on the long side, keeping the binned image's
@@ -854,9 +858,9 @@ mod tests {
         let p = camera_preview(&Arc::new(data.to_vec())).expect("sample has a camera preview");
         let (bw, bh) = b.dims;
         let grid = gain_grid(b.dims, (p.w, p.h));
-        let dev: Vec<f32> = colour::linear_luma_grid(&b.lin, bw, bh, grid)
-            .iter()
-            .map(|l| l * b.gain)
+        let dev: Vec<f32> = colour::linear_rgb_grid(&b.lin, bw, bh, grid)
+            .into_iter()
+            .map(|c| colour::luma(c) * b.gain)
             .collect();
         let preview = colour::srgb8_luma_grid(&p.px, p.channels, p.w, p.h, grid);
         (b.gain, band_error(&dev, &preview))

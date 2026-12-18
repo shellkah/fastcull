@@ -112,7 +112,8 @@ impl ToneLut {
     }
 }
 
-fn srgb_eotf(v: f32) -> f32 {
+/// The sRGB transfer function's inverse: encoded 0..=1 to linear light.
+pub(super) fn srgb_eotf(v: f32) -> f32 {
     if v <= 0.04045 {
         v / 12.92
     } else {
@@ -120,41 +121,67 @@ fn srgb_eotf(v: f32) -> f32 {
     }
 }
 
+/// Rec. 709 luma of linear RGB.
+#[inline]
+pub(super) fn luma(rgb: [f32; 3]) -> f32 {
+    LUMA[0] * rgb[0] + LUMA[1] * rgb[1] + LUMA[2] * rgb[2]
+}
+
 /// Sum `value(x, y)` into the `grid` cell each pixel falls in, sampling every
-/// `step`th pixel on both axes; returns the per-cell means.
+/// `step`th pixel on both axes; returns the per-cell means (NaN for a cell no
+/// sample fell in).
 fn grid_means(
     w: usize,
     h: usize,
     (gw, gh): (usize, usize),
-    value: impl Fn(usize, usize) -> f32,
-) -> Vec<f32> {
+    value: impl Fn(usize, usize) -> [f32; 3],
+) -> Vec<[f32; 3]> {
     // ~8 samples per cell and axis are plenty for a mean; big previews are sampled.
     let step = (w / (gw * 8)).min(h / (gh * 8)).max(1);
-    let mut sum = vec![0f64; gw * gh];
+    let mut sum = vec![[0f64; 3]; gw * gh];
     let mut n = vec![0u32; gw * gh];
     for y in (0..h).step_by(step) {
         let row = y * gh / h * gw;
         for x in (0..w).step_by(step) {
             let cell = row + x * gw / w;
-            sum[cell] += value(x, y) as f64;
+            let v = value(x, y);
+            for c in 0..3 {
+                sum[cell][c] += v[c] as f64;
+            }
             n[cell] += 1;
         }
     }
     sum.iter()
         .zip(&n)
-        .map(|(&s, &k)| {
+        .map(|(s, &k)| {
             if k == 0 {
-                f32::NAN
+                [f32::NAN; 3]
             } else {
-                (s / k as f64) as f32
+                s.map(|s| (s / k as f64) as f32)
             }
         })
         .collect()
 }
 
-/// Mean linear luma (Rec. 709 weights) of an 8-bit sRGB image with `channels` = 3
-/// or 4, over a `grid` of cells spanning the whole image. Cells must not outnumber
-/// pixels on either axis; large images are sampled, not read in full.
+/// Mean linear RGB of an 8-bit sRGB image with `channels` = 3 or 4, over a
+/// `grid` of cells spanning the whole image. Cells must not outnumber pixels on
+/// either axis; large images are sampled, not read in full.
+pub(super) fn srgb8_rgb_grid(
+    px: &[u8],
+    channels: usize,
+    w: usize,
+    h: usize,
+    grid: (usize, usize),
+) -> Vec<[f32; 3]> {
+    let lut: Vec<f32> = (0..=255).map(|v| srgb_eotf(v as f32 / 255.0)).collect();
+    grid_means(w, h, grid, |x, y| {
+        let p = &px[(y * w + x) * channels..][..3];
+        [0, 1, 2].map(|c| lut[p[c] as usize])
+    })
+}
+
+/// Mean linear luma (Rec. 709 weights) of an 8-bit sRGB image, like
+/// [`srgb8_rgb_grid`].
 pub(super) fn srgb8_luma_grid(
     px: &[u8],
     channels: usize,
@@ -162,19 +189,21 @@ pub(super) fn srgb8_luma_grid(
     h: usize,
     grid: (usize, usize),
 ) -> Vec<f32> {
-    let lut: Vec<f32> = (0..=255).map(|v| srgb_eotf(v as f32 / 255.0)).collect();
-    grid_means(w, h, grid, |x, y| {
-        let p = &px[(y * w + x) * channels..][..3];
-        (0..3).map(|c| LUMA[c] * lut[p[c] as usize]).sum()
-    })
+    let cells = srgb8_rgb_grid(px, channels, w, h, grid);
+    cells.into_iter().map(luma).collect()
 }
 
-/// Mean luma of interleaved linear RGB over a `grid` spanning the image, like
-/// [`srgb8_luma_grid`].
-pub(super) fn linear_luma_grid(rgb: &[f32], w: usize, h: usize, grid: (usize, usize)) -> Vec<f32> {
+/// Mean of interleaved linear RGB over a `grid` spanning the image, like
+/// [`srgb8_rgb_grid`].
+pub(super) fn linear_rgb_grid(
+    rgb: &[f32],
+    w: usize,
+    h: usize,
+    grid: (usize, usize),
+) -> Vec<[f32; 3]> {
     grid_means(w, h, grid, |x, y| {
         let p = &rgb[(y * w + x) * 3..][..3];
-        (0..3).map(|c| LUMA[c] * p[c]).sum()
+        [p[0], p[1], p[2]]
     })
 }
 
