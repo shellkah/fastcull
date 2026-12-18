@@ -26,3 +26,13 @@ Execute part 1 of 2 of the implementation plan at `docs/superpowers/plans/2026-1
 - **Branch:** work on branch `feat/raw-develop`.
 - **Workspace:** set up the workspace as the skill says.
 - **Not the last part:** when the final review passes, report and stop without running `superpowers:finishing-a-development-branch`; the next part continues on this branch. Before you stop, check off every task of this part in its plan file: the next part's completeness check reads those checkboxes.
+
+## Part 2 of 2: App wiring
+
+Execute part 2 of 2 of the implementation plan at `docs/superpowers/plans/2026-12-14-raw-develop-part-2-app-wiring.md` (spec: `docs/superpowers/specs/2026-12-14-raw-develop-design.md`).
+
+- **Skill:** use `superpowers:subagent-driven-development`.
+- **Why this mode:** the five tasks build on each other's types (`Source`, `CacheKey`, `Want`, the paint rules), and their failure modes, such as a JPEG painted under an accent RAW badge or a develop lane that loses or repeats work, show up only as timing in the GUI, so each task needs its own reviewer before the next one builds on it.
+- **Branch:** work on branch `feat/raw-develop`.
+- **Previous part:** continue on that branch in the worktree part 1 used (`/home/fxxx/projects/fastcull/.worktrees/feat-raw-develop`). First check that part 1 is complete: every task in `docs/superpowers/plans/2026-12-14-raw-develop-part-1-engine.md` is checked off (its executor ticks them only after its final review passes). If it is not, stop and say so.
+- **Last part:** this is the last part. When the final review passes, check off every task of this part in its plan file, report (including Task 5's PR open items), and stop. Do not run `superpowers:finishing-a-development-branch`: autopilot opens the PR.
