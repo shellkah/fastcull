@@ -826,9 +826,15 @@ mod tests {
             preview.h as usize,
             (gw, gh),
         );
-        let mut errs: Vec<f32> = d
+        band_error(&d, &p)
+    }
+
+    /// Median, 25th and 75th percentile, in stops, of `dev / preview` (linear
+    /// luma, one grid) over the cells whose preview is a midtone.
+    fn band_error(dev: &[f32], preview: &[f32]) -> (f32, f32, f32) {
+        let mut errs: Vec<f32> = dev
             .iter()
-            .zip(&p)
+            .zip(preview)
             .filter(|&(&dv, &pv)| (0.05..=0.5).contains(&pv) && dv > 0.0)
             .map(|(&dv, &pv)| (dv / pv).log2())
             .collect();
@@ -838,6 +844,22 @@ mod tests {
         errs.sort_by(f32::total_cmp);
         let q = |f: f32| errs[((errs.len() - 1) as f32 * f) as usize];
         (q(0.5), q(0.25), q(0.75))
+    }
+
+    /// The shot's exposure gain, and the midtone error before the tone curve:
+    /// the binned linear develop times the gain against the preview's linear
+    /// luma, on the gain's own grid (sensor orientation).
+    fn gain_and_pre_curve_error(data: &[u8]) -> (f32, (f32, f32, f32)) {
+        let b = guarded(|| pool().install(|| bin_and_match(Arc::new(data.to_vec())))).unwrap();
+        let p = camera_preview(&Arc::new(data.to_vec())).expect("sample has a camera preview");
+        let (bw, bh) = b.dims;
+        let grid = gain_grid(b.dims, (p.w, p.h));
+        let dev: Vec<f32> = colour::linear_luma_grid(&b.lin, bw, bh, grid)
+            .iter()
+            .map(|l| l * b.gain)
+            .collect();
+        let preview = colour::srgb8_luma_grid(&p.px, p.channels, p.w, p.h, grid);
+        (b.gain, band_error(&dev, &preview))
     }
 
     fn write_jpeg(dir: &Path, file: String, img: &DecodedImage) {
@@ -904,9 +926,11 @@ mod tests {
             assert_eq!(source_dims, (full.w, full.h), "{}: source dims", name(&p));
 
             let (med, p25, p75) = midtone_error(&fit, &preview);
+            let (gain, (pre, pre25, pre75)) = gain_and_pre_curve_error(&data);
             println!(
                 "{}: orientation {orientation}, fit {}x{}, full {}x{}, preview {}x{}, \
-                 midtone error {med:+.2} stops (p25 {p25:+.2}, p75 {p75:+.2})",
+                 gain {gain:.3}, midtone error pre-curve {pre:+.2} stops (p25 {pre25:+.2}, \
+                 p75 {pre75:+.2}), developed {med:+.2} stops (p25 {p25:+.2}, p75 {p75:+.2})",
                 name(&p),
                 fit.w,
                 fit.h,
