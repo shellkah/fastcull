@@ -26,7 +26,8 @@
 //! rawler's lossless-JPEG header parser reads until it finds its markers, up
 //! to the end of what it is given. The check hands it one strip to the end of
 //! the file (CR2's) and strips and tiles cut to their byte counts, at most twice
-//! the file's length in all, so its work stays linear in the file's size.
+//! the file's length in all, each parse counted as 4 KB at least, so its work
+//! stays linear in the file's size.
 //!
 //! Parsing goes through rawler's own public parsers (the same structures
 //! `get_decoder` builds), reads only the file's bytes, and treats a header that
@@ -90,6 +91,11 @@ const MAX_DEPTH: usize = 8;
 const MAX_CHAIN: usize = 16;
 /// SOI, a one-component SOF3 and an SOS: the smallest lossless-JPEG strip.
 const MIN_LJPEG_BYTES: usize = 25;
+/// What each lossless-JPEG header parse costs against the scan budget, at
+/// least: a parse has a fixed cost, so many tiny pieces (one header listed a
+/// million times) would stall the check for tens of seconds within the byte
+/// budget alone. Real lossless-JPEG tiles hold 8 KB and more.
+const MIN_LJPEG_CHARGE: usize = 4096;
 
 /// Reject a RAW whose header declares an image larger than
 /// `MAX_DECODE_PIXELS`, or a TIFF chain rawler would follow forever. Formats
@@ -265,7 +271,7 @@ impl<'a> Walk<'a> {
             if !piece.starts_with(&[0xFF, 0xD8]) {
                 continue;
             }
-            if self.scanned + piece.len() > 2 * data.len() {
+            if self.scanned + piece.len().max(MIN_LJPEG_CHARGE) > 2 * data.len() {
                 return Err(DecodeError::Decode(
                     "RAW header: lossless-JPEG strips and tiles overrun the file".into(),
                 ));
@@ -290,7 +296,7 @@ impl<'a> Walk<'a> {
         if !piece.starts_with(&[0xFF, 0xD8]) {
             return None;
         }
-        self.scanned += piece.len();
+        self.scanned += piece.len().max(MIN_LJPEG_CHARGE);
         let ljpeg = LjpegDecompressor::new(piece).ok()?;
         Some((ljpeg.width(), ljpeg.height()))
     }
@@ -569,7 +575,8 @@ mod tests {
         j.extend(w.to_be_bytes());
         j.extend([1, 1, 0x11, 0]);
         j.extend([0xFF, 0xDA, 0x00, 0x08, 1, 1, 0x00, 1, 0, 0]);
-        j.extend([0u8; 64]);
+        // As long as the smallest piece the scan budget counts.
+        j.resize(MIN_LJPEG_CHARGE, 0);
         j
     }
 
@@ -739,6 +746,38 @@ mod tests {
             (STRIP_OFFSETS, 4, 8),
         ];
         assert!(check(&tiff(MAKE_ONLY, strips, NIKON)).is_ok());
+    }
+
+    #[test]
+    fn tiny_lossless_jpeg_pieces_cost_a_minimum_each() {
+        // One small lossless-JPEG header listed as every tile, as many times as
+        // the file has room for, within twice its bytes: each parse counts as
+        // MIN_LJPEG_CHARGE, so the check refuses after a bounded number of parses.
+        let mut piece = ljpeg(16, 16);
+        piece.truncate(40);
+        let len = 64 * 1024;
+        let n = len / MIN_LJPEG_BYTES;
+        assert!(n * piece.len() <= 2 * len);
+        let offsets = vec![TAIL; n];
+        let counts = vec![piece.len() as u32; n];
+        let ifd: [(u16, &[u32]); 4] = [
+            (COMPRESSION, &[7]),
+            (BITS_PER_SAMPLE, &[16]),
+            (TILE_OFFSETS, &offsets),
+            (TILE_BYTE_COUNTS, &counts),
+        ];
+        let mut dng = tiff_longs(&ifd, &piece);
+        dng.resize(len.max(dng.len()), 0);
+        let (result, scanned) = scan(&dng);
+        assert!(
+            matches!(&result, Err(DecodeError::Decode(m)) if m.contains("overrun")),
+            "{result:?}"
+        );
+        let parses = scanned / MIN_LJPEG_CHARGE;
+        assert!(
+            parses <= 2 * dng.len() / MIN_LJPEG_CHARGE,
+            "{parses} parses"
+        );
     }
 
     #[test]
