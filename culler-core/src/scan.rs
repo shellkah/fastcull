@@ -7,6 +7,7 @@
 //! Zero GUI dependencies.
 
 use crate::model::{CaptureTime, ExifSummary, JPEG_EXTS, RAW_EXTS, Shot};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -105,6 +106,8 @@ pub fn scan_report(dir: &Path) -> Result<(Vec<Shot>, Vec<PathBuf>), ScanError> {
 
     let mut shots: Vec<Shot> = Vec::new();
     let mut raw_only: Vec<PathBuf> = Vec::new();
+    // RAW-only stems whose EXIF only rawler reads: (stem, raw, sidecar).
+    let mut rawler_only: Vec<(String, PathBuf, Option<PathBuf>)> = Vec::new();
     for (stem, group) in groups {
         match group.jpeg {
             Some(jpeg) => {
@@ -121,9 +124,13 @@ pub fn scan_report(dir: &Path) -> Result<(Vec<Shot>, Vec<PathBuf>), ScanError> {
             None => {
                 match group.raw {
                     // A previewable RAW-only stem (any rawler format) is a cullable shot,
-                    // shown via its embedded JPEG. Capture/EXIF come from that JPEG.
+                    // shown via its embedded preview. A RAF's capture/EXIF come from its
+                    // embedded JPEG; the other formats' are read below.
+                    Some(raw) if raw_ext_supported(&raw) && !is_raf(&raw) => {
+                        rawler_only.push((stem, raw, group.sidecar));
+                    }
                     Some(raw) if raw_ext_supported(&raw) => {
-                        let (capture, exif) = read_exif_data_raw(&raw);
+                        let (capture, exif) = read_exif_data_raf(&raw);
                         shots.push(Shot {
                             stem,
                             jpeg: None,
@@ -140,6 +147,27 @@ pub fn scan_report(dir: &Path) -> Result<(Vec<Shot>, Vec<PathBuf>), ScanError> {
                 }
             }
         }
+    }
+    // rawler reads each whole file and parses it (~80 ms for a CR3), so these
+    // run side by side in the develop pool (not started for a folder without
+    // them); `sort_shots` orders the result.
+    if !rawler_only.is_empty() {
+        shots.extend(crate::develop::pool().install(|| {
+            rawler_only
+                .into_par_iter()
+                .map(|(stem, raw, sidecar)| {
+                    let (capture, exif) = read_exif_data_rawler(&raw);
+                    Shot {
+                        stem,
+                        jpeg: None,
+                        raw: Some(raw),
+                        sidecar,
+                        capture,
+                        exif,
+                    }
+                })
+                .collect::<Vec<_>>()
+        }));
     }
     sort_shots(&mut shots);
     Ok((shots, raw_only))
@@ -232,20 +260,20 @@ fn read_exif_data_raf(raf: &Path) -> (CaptureTime, Option<ExifSummary>) {
     }
 }
 
-/// Capture time + `ExifSummary` for a RAW-only stem: RAF through its embedded
-/// JPEG, every other rawler format through rawler's EXIF block. Any failure
-/// degrades to default `CaptureTime` + `None`.
-fn read_exif_data_raw(raw: &Path) -> (CaptureTime, Option<ExifSummary>) {
-    let is_raf = raw
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("raf"));
-    if is_raf {
-        return read_exif_data_raf(raw);
-    }
+/// True for a Fuji RAF (by extension, any case).
+fn is_raf(raw: &Path) -> bool {
+    raw.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("raf"))
+}
+
+/// Capture time + `ExifSummary` for a RAW-only stem of a non-RAF rawler format,
+/// through rawler's EXIF block. Any failure degrades to default `CaptureTime` +
+/// `None`.
+fn read_exif_data_rawler(raw: &Path) -> (CaptureTime, Option<ExifSummary>) {
     let Ok(data) = std::fs::read(raw) else {
         return (CaptureTime::default(), None);
     };
-    match crate::develop::raw_exif(&data) {
+    match crate::develop::raw_exif(data) {
         Ok(exif) => rawler_capture_and_summary(&exif),
         Err(_) => (CaptureTime::default(), None),
     }
@@ -1299,6 +1327,22 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[ignore = "timing: run in release with FASTCULL_RAW_SAMPLES=<dir>"]
+    fn scan_timing_on_samples() {
+        let dir = std::env::var_os("FASTCULL_RAW_SAMPLES").expect("FASTCULL_RAW_SAMPLES");
+        for run in ["cold-ish", "warm"] {
+            let t = std::time::Instant::now();
+            let shots = scan(Path::new(&dir)).unwrap();
+            println!(
+                "{run}: {} shots ({} RAW-only) in {:.0} ms",
+                shots.len(),
+                shots.iter().filter(|s| s.jpeg.is_none()).count(),
+                t.elapsed().as_secs_f64() * 1000.0
+            );
+        }
     }
 
     #[test]

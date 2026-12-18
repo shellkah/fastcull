@@ -503,11 +503,13 @@ fn camera_preview(data: &Arc<Vec<u8>>) -> Option<Preview> {
 /// orientation) with the shot's EXIF orientation (1..=8, else 1). `Unsupported`
 /// for a file rawler doesn't recognise or one with no preview. Runs the header
 /// pre-check, then rawler, inside the panic boundary and the develop pool; the
-/// bytes are never mapped.
-pub(crate) fn camera_preview_rgba(data: &[u8]) -> Result<(DecodedImage, u16), DecodeError> {
+/// bytes (the whole file, read) are never mapped, and rawler takes them
+/// without a copy.
+pub(crate) fn camera_preview_rgba(data: Vec<u8>) -> Result<(DecodedImage, u16), DecodeError> {
+    let data = Arc::new(data);
     guarded(|| {
         pool().install(|| {
-            let src = RawSource::new_from_slice(data);
+            let src = RawSource::new_from_shared_vec(data);
             header::check_declared_sizes(&src)?;
             let decoder = rawler::get_decoder(&src).map_err(rawler_error)?;
             let img = decoder
@@ -538,12 +540,14 @@ pub(crate) fn camera_preview_rgba(data: &[u8]) -> Result<(DecodedImage, u16), De
     })
 }
 
-/// rawler's EXIF block for a RAW's bytes (header pre-check first), inside the
-/// panic boundary and the develop pool. Any failure is an `Err`.
-pub(crate) fn raw_exif(data: &[u8]) -> Result<rawler::exif::Exif, DecodeError> {
+/// rawler's EXIF block for a RAW's bytes (the whole file, read, taken without
+/// a copy; header pre-check first), inside the panic boundary and the develop
+/// pool. Any failure is an `Err`.
+pub(crate) fn raw_exif(data: Vec<u8>) -> Result<rawler::exif::Exif, DecodeError> {
+    let data = Arc::new(data);
     guarded(|| {
         pool().install(|| {
-            let src = RawSource::new_from_slice(data);
+            let src = RawSource::new_from_shared_vec(data);
             header::check_declared_sizes(&src)?;
             let decoder = rawler::get_decoder(&src).map_err(rawler_error)?;
             let md = decoder

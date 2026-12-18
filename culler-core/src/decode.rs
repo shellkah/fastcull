@@ -287,7 +287,7 @@ pub fn decode_with_source_dims(
         slice
     } else if is_non_raf_raw(path) {
         // Every other rawler format: its embedded camera preview, via rawler.
-        let (img, orientation) = crate::develop::camera_preview_rgba(&data)?;
+        let (img, orientation) = crate::develop::camera_preview_rgba(data)?;
         return fit_and_orient(img, target, orientation);
     } else {
         return Err(DecodeError::Unsupported);
