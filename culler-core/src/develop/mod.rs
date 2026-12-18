@@ -202,11 +202,22 @@ fn check_declared_dims(decoder: &dyn Decoder, src: &RawSource) -> Result<(), Dec
     check_dims(probe.width, probe.height)
 }
 
-fn develop_bytes(
-    data: Arc<Vec<u8>>,
-    fit: Option<(u32, u32)>,
-    xtrans: XTransFull,
-) -> Result<(DecodedImage, (u32, u32)), DecodeError> {
+/// The first half of every develop: the RAW decoded and checked, its crop
+/// binned to linear sRGB, and the shot's exposure gain.
+struct Binned {
+    raw: RawImage,
+    cfa: CFA,
+    area: Rect,
+    levels: Levels,
+    colour: Colour,
+    orientation: u16,
+    /// The binned crop, interleaved linear sRGB, `dims` in sensor orientation.
+    lin: Vec<f32>,
+    dims: (usize, usize),
+    gain: f32,
+}
+
+fn bin_and_match(data: Arc<Vec<u8>>) -> Result<Binned, DecodeError> {
     let src = RawSource::new_from_shared_vec(data.clone());
     // Declared sizes, from the header bytes alone, before rawler allocates for any.
     header::check_declared_sizes(&src)?;
@@ -233,12 +244,9 @@ fn develop_bytes(
     let area = crop_area(&raw)?;
     let levels = Levels::of(&raw)?;
     let colour = Colour::of(&raw)?;
-    let rotates = matches!(orientation, 5..=8);
-    let (cw, ch) = (area.d.w as u32, area.d.h as u32);
-    let source_dims = if rotates { (ch, cw) } else { (cw, ch) };
 
     // Binned, linear sRGB: the whole fit develop, and the raw side of the gain.
-    let (mut lin, (bw, bh)) = match &raw.data {
+    let (mut lin, dims) = match &raw.data {
         RawImageData::Integer(v) => bin_cfa(v, &raw, area, &levels, &cfa)?,
         RawImageData::Float(v) => bin_cfa(v, &raw, area, &levels, &cfa)?,
     };
@@ -246,7 +254,42 @@ fn develop_bytes(
         let out = colour.linear([px[0], px[1], px[2]]);
         px.copy_from_slice(&out);
     });
-    let gain = exposure_gain(&lin, (bw, bh), preview.as_ref());
+    // The preview (a full-size RGB image for most non-RAF formats) is done with
+    // here: it must not live on through a full-size demosaic.
+    let gain = exposure_gain(&lin, dims, preview.as_ref());
+    drop(preview);
+    Ok(Binned {
+        raw,
+        cfa,
+        area,
+        levels,
+        colour,
+        orientation,
+        lin,
+        dims,
+        gain,
+    })
+}
+
+fn develop_bytes(
+    data: Arc<Vec<u8>>,
+    fit: Option<(u32, u32)>,
+    xtrans: XTransFull,
+) -> Result<(DecodedImage, (u32, u32)), DecodeError> {
+    let Binned {
+        raw,
+        cfa,
+        area,
+        levels,
+        colour,
+        orientation,
+        lin,
+        dims: (bw, bh),
+        gain,
+    } = bin_and_match(data)?;
+    let rotates = matches!(orientation, 5..=8);
+    let (cw, ch) = (area.d.w as u32, area.d.h as u32);
+    let source_dims = if rotates { (ch, cw) } else { (cw, ch) };
     let lut = ToneLut::new(gain);
 
     let image = match fit {
