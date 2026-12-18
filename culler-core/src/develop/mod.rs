@@ -80,8 +80,13 @@ pub fn check_dims(w: usize, h: usize) -> Result<(), DecodeError> {
     }
 }
 
+/// A developed image and the size a `Full` develop of its RAW returns.
+pub type Developed = (DecodedImage, (u32, u32));
+
 /// Develop the RAW at `path` (see [`develop_with_source_dims`]), dropping the
-/// full-size dims.
+/// full-size dims. At most one `Full` develop runs at a time: the call blocks
+/// its thread until the one running finishes. Never call it from a
+/// develop-pool worker.
 pub fn develop(path: &Path, target: TargetSize) -> Result<DecodedImage, DecodeError> {
     develop_with_source_dims(path, target).map(|(image, _)| image)
 }
@@ -93,11 +98,33 @@ pub fn develop(path: &Path, target: TargetSize) -> Result<DecodedImage, DecodeEr
 /// orientation), even for `Fit`: zoom geometry needs it. `Scaled(_)` is
 /// `Unsupported`. A file rawler can't read, a truncated file or an unknown camera is
 /// an `Err`, never a panic.
+///
+/// At most one `Full` develop runs at a time: the call blocks its thread until
+/// the one running finishes, then takes 1-2 s itself (see
+/// [`develop_with_source_dims_while`] to give up on a stale one). Never call it
+/// from a develop-pool worker ([`pool`]): it runs its work in that pool.
 pub fn develop_with_source_dims(
     path: &Path,
     target: TargetSize,
 ) -> Result<(DecodedImage, (u32, u32)), DecodeError> {
-    develop_path_with(path, target, XTRANS_FULL)
+    develop_path_with(path, target, XTRANS_FULL, &|| true)
+        .map(|r| r.expect("a develop that is always wanted is never abandoned"))
+}
+
+/// [`develop_with_source_dims`] that gives up once the result is no longer
+/// wanted: `still_wanted` is asked before the file is read, again once the
+/// develop holds its turn (a `Full` develop waits for the one running), and
+/// between its decode and its demosaic or resize. `Ok(None)` means abandoned.
+/// Same rules: at most one `Full` at a time, the call blocks its thread, and
+/// never call it from a develop-pool worker. A `Full` develop for the app
+/// should come through here, so that a stale one waiting its turn doesn't
+/// hold a decode worker for seconds.
+pub fn develop_with_source_dims_while(
+    path: &Path,
+    target: TargetSize,
+    still_wanted: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Developed>, DecodeError> {
+    develop_path_with(path, target, XTRANS_FULL, still_wanted)
 }
 
 /// Demosaic used for X-Trans `Full` develops.
@@ -114,12 +141,20 @@ fn develop_path_with(
     path: &Path,
     target: TargetSize,
     xtrans: XTransFull,
-) -> Result<(DecodedImage, (u32, u32)), DecodeError> {
+    still_wanted: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Developed>, DecodeError> {
+    debug_assert!(
+        pool().current_thread_index().is_none(),
+        "develop called from a develop-pool worker"
+    );
     let fit = match target {
         TargetSize::Fit(w, h) => Some((w, h)),
         TargetSize::Full => None,
         TargetSize::Scaled(_) => return Err(DecodeError::Unsupported),
     };
+    if !still_wanted() {
+        return Ok(None);
+    }
     // Read, never mmap: a file shrinking under a mapping is a SIGBUS no panic
     // boundary catches.
     let data = Arc::new(std::fs::read(path).map_err(DecodeError::Io)?);
@@ -129,7 +164,10 @@ fn develop_path_with(
     let _one_at_a_time = fit
         .is_none()
         .then(|| FULL_DEVELOP.lock().unwrap_or_else(PoisonError::into_inner));
-    guarded(|| pool().install(|| develop_bytes(data, fit, xtrans)))
+    if !still_wanted() {
+        return Ok(None);
+    }
+    guarded(|| pool().install(|| develop_bytes(data, fit, xtrans, still_wanted)))
 }
 
 fn rawler_error(e: RawlerError) -> DecodeError {
@@ -275,7 +313,13 @@ fn develop_bytes(
     data: Arc<Vec<u8>>,
     fit: Option<(u32, u32)>,
     xtrans: XTransFull,
-) -> Result<(DecodedImage, (u32, u32)), DecodeError> {
+    still_wanted: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Developed>, DecodeError> {
+    let binned = bin_and_match(data)?;
+    // The decode is done; the demosaic (Full) or the resize (Fit) is next.
+    if !still_wanted() {
+        return Ok(None);
+    }
     let Binned {
         raw,
         cfa,
@@ -286,7 +330,7 @@ fn develop_bytes(
         lin,
         dims: (bw, bh),
         gain,
-    } = bin_and_match(data)?;
+    } = binned;
     let rotates = matches!(orientation, 5..=8);
     let (cw, ch) = (area.d.w as u32, area.d.h as u32);
     let source_dims = if rotates { (ch, cw) } else { (cw, ch) };
@@ -314,7 +358,7 @@ fn develop_bytes(
         }
     };
     let (rgba, w, h) = apply_orientation(image.rgba, image.w, image.h, orientation);
-    Ok((DecodedImage { w, h, rgba }, source_dims))
+    Ok(Some((DecodedImage { w, h, rgba }, source_dims)))
 }
 
 /// Bin the crop by the CFA's block: 2x2 for Bayer, 3x3 for X-Trans.
@@ -756,6 +800,82 @@ mod tests {
         assert!(develop(&fixture("synthetic_bayer.dng"), TargetSize::Full).is_ok());
     }
 
+    #[test]
+    fn unwanted_develop_does_no_work() {
+        // Abandoned before the file is read: no Io error for a missing file.
+        let missing = Path::new("/nonexistent/does/not/exist.raf");
+        for target in [FIT, TargetSize::Full] {
+            assert!(matches!(
+                develop_with_source_dims_while(missing, target, &|| false),
+                Ok(None)
+            ));
+            let fixture = fixture("synthetic_bayer.dng");
+            assert!(matches!(
+                develop_with_source_dims_while(&fixture, target, &|| false),
+                Ok(None)
+            ));
+        }
+        // Wanted throughout: the same develop as `develop_with_source_dims`.
+        let path = fixture("synthetic_bayer.dng");
+        let (img, dims) = develop_with_source_dims_while(&path, FIT, &|| true)
+            .unwrap()
+            .expect("wanted develop");
+        assert_eq!(dims, (148, 224));
+        assert_eq!(img.rgba.len(), (img.w * img.h * 4) as usize);
+    }
+
+    #[test]
+    fn stale_full_develop_waiting_its_turn_is_abandoned() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let wanted = AtomicBool::new(true);
+        let asked = AtomicUsize::new(0);
+        let still_wanted = || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            wanted.load(Ordering::SeqCst)
+        };
+        let path = fixture("synthetic_bayer.dng");
+        // Another Full develop holds the turn while this one is asked for.
+        let turn = FULL_DEVELOP.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = std::thread::scope(|s| {
+            let waiting = s.spawn(|| {
+                develop_with_source_dims_while(&path, TargetSize::Full, &still_wanted)
+                    .map(|r| r.is_some())
+            });
+            // Wanted when it started; the user moves on while it waits.
+            while asked.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            wanted.store(false, Ordering::SeqCst);
+            drop(turn);
+            waiting.join().unwrap()
+        });
+        assert!(matches!(result, Ok(false)), "{result:?}");
+        // Asked before reading the file and once it held the turn, never after.
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "develop-pool worker")]
+    fn develop_from_a_pool_worker_is_a_bug() {
+        let _ = pool().install(|| develop(&fixture("synthetic_bayer.dng"), FIT));
+    }
+
+    #[test]
+    fn develop_unwanted_after_its_decode_is_abandoned() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let path = fixture("synthetic_bayer.dng");
+        for target in [FIT, TargetSize::Full] {
+            // Wanted at the start and at its turn; not once the decode is done.
+            let asked = AtomicUsize::new(0);
+            let still_wanted = || asked.fetch_add(1, Ordering::SeqCst) < 2;
+            let r = develop_with_source_dims_while(&path, target, &still_wanted);
+            assert!(matches!(r, Ok(None)), "{target:?}");
+            assert_eq!(asked.load(Ordering::SeqCst), 3);
+        }
+    }
+
     // ---- real cameras: #[ignore], FASTCULL_RAW_SAMPLES=<dir> ----
 
     /// The RAWs in `FASTCULL_RAW_SAMPLES` (symlinks followed, non-RAW files
@@ -1107,7 +1227,9 @@ mod tests {
             if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("raf")) {
                 for xtrans in [XTransFull::Markesteijn, XTransFull::Bilinear] {
                     let t = Instant::now();
-                    develop_path_with(&p, TargetSize::Full, xtrans).unwrap();
+                    develop_path_with(&p, TargetSize::Full, xtrans, &|| true)
+                        .unwrap()
+                        .unwrap();
                     println!(
                         "{}\tfull in-pool, X-Trans {xtrans:?}: {:.0}",
                         name(&p),
