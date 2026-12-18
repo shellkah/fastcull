@@ -6,9 +6,10 @@
 //! The fields are exactly the ones rawler's decoders size their buffers from:
 //! - TIFF-based (NEF, ARW, CR2, ORF, PEF, SRW, RW2, DNG, ...): every IFD rawler
 //!   parses (chain, SubIFDs, EXIF), checking ImageWidth x ImageLength,
-//!   TileWidth x TileLength, Panasonic's sensor size, Kodak's KDC size, and
-//!   the lossless-JPEG frame size of the strip CR2 decodes and of every strip
-//!   and tile DNG decodes.
+//!   TileWidth x TileLength, a tiled IFD's whole buffer (samples per pixel and
+//!   tile padding in), Panasonic's sensor size, Kodak's KDC size, and the
+//!   lossless-JPEG frame size of the strip CR2 decodes and of every strip and
+//!   tile DNG decodes.
 //! - RAF: the main IFD (the embedded JPEG's TIFF, searched first for the raw
 //!   size) and the Fuji raw IFD (RawImageFullWidth x RawImageFullHeight), and
 //!   the RAF directory's RawImageFullSize.
@@ -206,6 +207,13 @@ impl<'a> Walk<'a> {
         };
         pair(IMAGE_WIDTH, IMAGE_LENGTH)?;
         pair(TILE_WIDTH, TILE_LENGTH)?;
+        // A tiled IFD rawler decodes (a DNG's raw or preview image, a NEF's
+        // IFD0 thumbnail) takes a buffer padded to whole tiles.
+        if tiled(ifd)
+            && let Some((w, h)) = plain_image_size(ifd)
+        {
+            check_dims(w, h)?;
+        }
         pair(FUJI_FULL_WIDTH, FUJI_FULL_HEIGHT)?;
         if let (Some(w), Some(h)) = (value(KDC_WIDTH), value(KDC_LENGTH)) {
             check_dims(w.saturating_add(80), h.saturating_add(70))?;
@@ -348,18 +356,32 @@ fn lossless_jpeg(ifd: &IFD) -> bool {
 /// raw IFD: width x samples per pixel by height, each rounded up to whole
 /// tiles when the IFD is tiled.
 pub(super) fn check_plain_image(ifd: &IFD) -> Result<(), DecodeError> {
-    let value = |tag: u16| first_value(ifd, tag);
-    let (Some(w), Some(h)) = (value(IMAGE_WIDTH), value(IMAGE_LENGTH)) else {
+    let Some((w, h)) = plain_image_size(ifd) else {
         return Err(DecodeError::Decode("raw IFD without image size".into()));
     };
+    check_dims(w, h)
+}
+
+/// The buffer `plain_image_from_ifd` reserves for an IFD (see
+/// [`check_plain_image`]): width x samples per pixel, height. `None` without
+/// an image size.
+fn plain_image_size(ifd: &IFD) -> Option<(usize, usize)> {
+    let value = |tag: u16| first_value(ifd, tag);
+    let (w, h) = (value(IMAGE_WIDTH)?, value(IMAGE_LENGTH)?);
     let cpp = value(SAMPLES_PER_PIXEL).unwrap_or(1);
-    let tiled = ifd.get_entry(STRIP_OFFSETS).is_none() && ifd.get_entry(TILE_OFFSETS).is_some();
     let round_up = |n: usize, tile: usize| n.div_ceil(tile).saturating_mul(tile);
     let (w, h) = match (value(TILE_WIDTH), value(TILE_LENGTH)) {
-        (Some(tw), Some(th)) if tiled && tw > 0 && th > 0 => (round_up(w, tw), round_up(h, th)),
+        (Some(tw), Some(th)) if tiled(ifd) && tw > 0 && th > 0 => {
+            (round_up(w, tw), round_up(h, th))
+        }
         _ => (w, h),
     };
-    check_dims(w.saturating_mul(cpp), h)
+    Some((w.saturating_mul(cpp), h))
+}
+
+/// Tiled, as `plain_image_from_ifd` decides: tile offsets and no strips.
+fn tiled(ifd: &IFD) -> bool {
+    ifd.get_entry(STRIP_OFFSETS).is_none() && ifd.get_entry(TILE_OFFSETS).is_some()
 }
 
 fn first_value(ifd: &IFD, tag: u16) -> Option<usize> {
@@ -684,6 +706,42 @@ mod tests {
     }
 
     #[test]
+    fn tiled_ifd_buffer_in_any_ifd() {
+        // A preview sub-IFD (NewSubFileType 1) whose 1 x 300M tiles pad its
+        // 1000 x 1 image to 1000 x 300M: rawler's preview decode would reserve that.
+        let preview = |tw: u32, th: u32| {
+            let sub = &[
+                (0x00FE, 4, 1), // NewSubFileType: reduced resolution
+                (IMAGE_WIDTH, 4, 1000),
+                (IMAGE_LENGTH, 4, 1),
+                (TILE_WIDTH, 4, tw),
+                (TILE_LENGTH, 4, th),
+                (TILE_OFFSETS, 4, 8),
+            ];
+            tiff(MAKE_ONLY, sub, NIKON)
+        };
+        assert!(rejected(&preview(1, 300_000_000)));
+        assert!(check(&preview(256, 256)).is_ok());
+        // ...the same through the default view's camera-preview decode.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.nef");
+        std::fs::write(&path, preview(1, 300_000_000)).unwrap();
+        match crate::decode::decode(&path, crate::decode::TargetSize::Fit(1600, 1000)) {
+            Err(DecodeError::Decode(m)) => assert!(m.contains("decode limit"), "{m}"),
+            other => panic!("expected a decode-limit error, got {:?}", other.map(|_| ())),
+        }
+        // Strips are not padded to tiles.
+        let strips = &[
+            (IMAGE_WIDTH, 4, 1000),
+            (IMAGE_LENGTH, 4, 1),
+            (TILE_WIDTH, 4, 1),
+            (TILE_LENGTH, 4, 300_000_000),
+            (STRIP_OFFSETS, 4, 8),
+        ];
+        assert!(check(&tiff(MAKE_ONLY, strips, NIKON)).is_ok());
+    }
+
+    #[test]
     fn dng_plain_image_buffer() {
         let ifd = |entries: &[(u16, &[u32])]| {
             IFD::new_root(&mut Cursor::new(tiff_longs(entries, &[])), 0).unwrap()
@@ -962,8 +1020,7 @@ mod tests {
             "huge-tile.dng",
             &ljpeg_dng(true, &[(16, 16), (65535, 65535)]),
         );
-        // A DNG whose raw IFD passes the header check, but whose tiles round its
-        // buffer up to 1000 x 300M: caught on rawler's own raw IFD.
+        // A DNG whose tiles round its raw IFD's buffer up to 1000 x 300M.
         let tiles = tiff_longs(
             &[
                 (0xC612, &[0x0104_0000]), // DNGVersion
@@ -976,8 +1033,24 @@ mod tests {
             ],
             &[],
         );
-        assert!(check(&tiles).is_ok());
+        assert!(rejected(&tiles));
         develop_rejects("huge-tiles.dng", &tiles);
+        // A DNG whose raw IFD passes the header check (strips, 20000 x 15000)
+        // but whose three samples per pixel triple its buffer: caught on
+        // rawler's own raw IFD.
+        let rgb = tiff_longs(
+            &[
+                (0xC612, &[0x0104_0000]), // DNGVersion
+                (IMAGE_WIDTH, &[20000]),
+                (IMAGE_LENGTH, &[15000]),
+                (COMPRESSION, &[1]),
+                (SAMPLES_PER_PIXEL, &[3]),
+                (STRIP_OFFSETS, &[8]),
+            ],
+            &[],
+        );
+        assert!(check(&rgb).is_ok());
+        develop_rejects("huge-rgb.dng", &rgb);
         let mut looping = tiff(MAKE_ONLY, &[], NIKON);
         looping[next_ptr(1)..next_ptr(1) + 4].copy_from_slice(&8u32.to_le_bytes());
         develop_fails("loop.nef", &looping, "IFD chain");
