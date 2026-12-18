@@ -1274,6 +1274,48 @@ mod tests {
         }
     }
 
+    fn synthetic_dng() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/synthetic_bayer.dng")
+    }
+
+    #[test]
+    fn decode_reads_a_dng_camera_preview_through_rawler() {
+        // The fixture's preview: the 224x148 crop at half size (112x74), stored
+        // unrotated, EXIF orientation 6, one stop brighter than the raw.
+        let path = synthetic_dng();
+        for target in [TargetSize::Fit(1600, 1000), TargetSize::Full] {
+            let (img, dims) = decode_with_source_dims(&path, target).expect("DNG preview");
+            // Portrait, never upscaled: Fit and Full are the oriented preview.
+            assert_eq!((img.w, img.h), (74, 112), "{target:?}");
+            assert_eq!(dims, (74, 112), "{target:?}");
+            assert_eq!(img.rgba.len(), 74 * 112 * 4);
+            // Rotated 90 degrees clockwise: the crop's bottom-right red quadrant
+            // is now bottom-left, its top-left grey now top-right.
+            let px = |x: usize, y: usize| {
+                let i = (y * 74 + x) * 4;
+                [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2]]
+            };
+            let red = px(74 / 4, 112 * 3 / 4);
+            assert!(red[0] > red[1].saturating_add(60), "red {red:?}");
+            let grey = px(74 * 3 / 4, 112 / 4);
+            assert!(
+                grey[0].abs_diff(grey[2]) <= 8 && grey[1] < 200,
+                "grey {grey:?}"
+            );
+        }
+        let (fit, _) = decode_with_source_dims(&path, TargetSize::Fit(37, 56)).unwrap();
+        assert_eq!((fit.w, fit.h), (37, 56));
+        assert!(matches!(
+            decode(&path, TargetSize::Scaled(2)),
+            Err(DecodeError::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn embedded_thumbnail_is_none_for_a_non_raf_raw() {
+        assert!(embedded_thumbnail(&synthetic_dng()).is_none());
+    }
+
     #[test]
     fn rawler_preview_fit_swaps_the_box_for_rotated_orientations() {
         // A 400x200 stored preview, orientation 6 (rotate 90): the displayed

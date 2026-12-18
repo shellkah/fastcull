@@ -836,6 +836,29 @@ mod tests {
     }
 
     #[test]
+    fn dng_only_stem_is_promoted_through_rawler() {
+        // A real (synthetic) DNG: rawler reads its metadata at scan. It carries
+        // no capture time, so only the promotion is pinned.
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/synthetic_bayer.dng");
+        let bytes = std::fs::read(&fixture).unwrap();
+        assert!(crate::develop::raw_exif(bytes.clone()).is_ok());
+        let dir = unique_temp_dir("dngonly");
+        std::fs::write(dir.join("IMG_0001.dng"), &bytes).unwrap();
+        std::fs::write(dir.join("IMG_0002.DNG"), &bytes).unwrap();
+        let (shots, raw_only) = scan_report(&dir).unwrap();
+        assert_eq!(
+            stems(&shots),
+            vec!["IMG_0001".to_string(), "IMG_0002".to_string()]
+        );
+        assert!(raw_only.is_empty());
+        assert_eq!(shots[0].jpeg, None);
+        assert_eq!(shots[0].raw, Some(dir.join("IMG_0001.dng")));
+        assert_eq!(shots[1].raw, Some(dir.join("IMG_0002.DNG")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn jpeg_and_raf_sharing_a_stem_are_one_shot() {
         let dir = unique_temp_dir("rafpair");
         touch(&dir.join("DSCF0002.JPG"));
