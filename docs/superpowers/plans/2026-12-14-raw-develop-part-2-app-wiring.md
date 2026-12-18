@@ -10,7 +10,7 @@
 
 **Tech Stack:** Rust 2024, Slint 1.17, `culler_core::develop` (rawler 0.8 behind Part 1's panic boundary and pool), std threads + `Mutex`/`Condvar`.
 
-**Spec:** `/home/fxxx/projects/fastcull/.worktrees/feat-raw-develop/docs/superpowers/specs/2026-12-14-raw-develop-design.md` (Part 2 covers §3.2, §3.4, §5 cache keys / freshness / zoom / threads / memory, §6.1–6.3, §6.10, §6.13–6.14, §9 app-level, §10 `culler` pure tests, §11).
+**Spec:** `/home/fxxx/projects/fastcull/.worktrees/feat-raw-develop/docs/superpowers/specs/2026-12-14-raw-develop-design.md` (Part 2 covers §3.2, §3.4, §4 licence obligations, §5 cache keys / freshness / zoom / threads / memory, §6.1–6.3, §6.10, §6.13–6.14, §9 app-level, §10 `culler` pure tests, §11).
 
 ## Global Constraints
 
@@ -301,7 +301,7 @@ git commit -m "feat(ui): key decode caches by source; r develops the RAW, RAW-on
 - Modify: `culler/src/main.rs` (`request_current` splits wants by source; `main()` installs the panic hook)
 
 **Interfaces:**
-- Consumes: Task 1 `Want`, `CacheKey`, `Source`, `DecodeResult`, `Request`; `culler_core::develop::develop_with_source_dims_while`.
+- Consumes: Task 1 `Want`, `CacheKey`, `Source`, `DecodeResult`, `Request`; `culler_core::develop::develop_with_source_dims_while`; the `develop-{i}` thread names of `culler_core::develop::pool()` (index Cross-Part Interfaces), which the panic hook matches.
 - Produces (pipeline.rs):
   - `pub type JobId = (CacheKey, bool)` (the bool is "target is Full"); `pub fn job_id(w: &Want) -> JobId`.
   - `#[derive(Default)] pub struct DevelopQueue` (pure) with:
@@ -613,7 +613,7 @@ git commit -m "feat(ui): HUD reflects the painted source while a RAW develops"
 - Modify: `culler/ui/app.slint` (`callback develop-failed();` next to `thumbs-updated`, with a comment)
 
 **Interfaces:**
-- Consumes: Task 2 `run_develop`, `DevelopOutcome`; Task 1 `request_for`, `on_raw_key`, `raw_ext`, `WantCtx.failed`.
+- Consumes: Task 2 `run_develop`, `DevelopOutcome`; Task 1 `request_for`, `on_raw_key`, `raw_ext`, `WantCtx.failed`; `culler_core::decode::decode_with_source_dims` (index Cross-Part Interfaces) for the camera fallback.
 - Produces:
   - `Want.fallback: Option<PathBuf>`: for a `Developed` want, the shot's camera source path (`request_for(shot, false, false).0`: the JPEG, or the RAW itself for its preview). `None` for `Camera` wants. Update every `Want { .. }` literal.
   - `DecodeResult.develop_failed: bool`: true only on a fallback result; `false` everywhere else.
@@ -625,13 +625,13 @@ git commit -m "feat(ui): HUD reflects the painted source while a RAW develops"
 
 `run_develop`'s `Err(e)` arm becomes: `eprintln!`, then:
 - `decode_with_source_dims(fallback, w.target)` → `Done(Some(DecodeResult { source: Camera, source_dims: Some(dims), develop_failed: true, .. }))`;
-- that also fails, or there is no fallback → `Done(Some(placeholder, source: Camera, source_dims: None, develop_failed: true))` when `!w.thumb_first`, else `Done(None)`.
+- that also fails, or there is no fallback → `Done(Some(placeholder, source: Camera, source_dims: None, develop_failed: true))`, whatever `w.thumb_first` says. The failure must always reach the hop: a neighbour's develop that is still running when the user lands on that shot keeps its `thumb_first: true` (the new batch doesn't queue it twice), and dropping its result would leave the current shot under `RAW…` with nothing recorded.
 
 An abandoned develop is never a failure. The fallback doesn't re-check `still_wanted`: it is cheap and it is what records the failure.
 
 The hop, for a `develop_failed` result:
 1. `failures.record(index)`;
-2. cache and paint-check it as the `Camera` delivery it is (it won't paint: `Developed` is still wanted);
+2. cache and paint-check it as the `Camera` delivery it is (it won't paint: `Developed` is still wanted). Skip this step for a placeholder (`source_dims` None) of a shot other than the current one: that tile keeps its thumbnail or grey, as the JPEG path does for a neighbour's failed decode, and landing on the shot later requests its camera image;
 3. last, with every guard dropped, if `index` is the current shot, `app.invoke_develop_failed()`.
 
 The `develop-failed` handler runs `request_current(); refresh_view();`. The shot now routes to `Camera`, whose image is in the cache, so it paints at once, and the HUD shows a dim badge.
@@ -653,10 +653,10 @@ fn develop_error_returns_camera_image_flagged_fallback() {
 }
 
 #[test]
-fn develop_and_camera_failing_gives_a_placeholder_for_the_current_shot_only() {
-    // bad .NEF + a fallback that doesn't exist:
-    // thumb_first false -> Done(Some(r)) with r.source_dims None, r.develop_failed, r.source == C;
-    // thumb_first true (a neighbour) -> Done(None).
+fn develop_and_camera_failing_still_reports_the_failure() {
+    // bad .NEF + a fallback that doesn't exist, for thumb_first false AND true
+    // (a neighbour develop still running when the user lands on it):
+    // Done(Some(r)) with r.source_dims None, r.develop_failed, r.source == C.
 }
 ```
 
@@ -763,7 +763,7 @@ Run, from the worktree root:
 
 ```bash
 bash -n culler/macos/bundle-app.sh && bash -n culler/macos/make-dmg.sh
-grep -n THIRD_PARTY_LICENSES culler/macos/bundle-app.sh | head -1   # must sit above the first codesign line
+grep -n 'THIRD_PARTY_LICENSES\|^codesign' culler/macos/bundle-app.sh   # the THIRD_PARTY_LICENSES line must come before the first codesign line
 cargo build --release --locked -p culler
 python3 -I - <<'EOF'
 import os, subprocess, tempfile, yaml
