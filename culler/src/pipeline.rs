@@ -131,21 +131,67 @@ mod scheduler_tests {
 }
 
 use culler_core::decode::{DecodedImage, TargetSize, decode_with_source_dims, embedded_thumbnail};
+use culler_core::develop::{develop_with_source_dims, develop_with_source_dims_while};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Which image of a shot a decode is: the camera's own (its JPEG, or a RAW-only
+/// shot's embedded preview) or our develop of its RAW. One RAW path yields both.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Source {
+    Camera,
+    Developed,
+}
+
+impl Source {
+    pub fn other(self) -> Source {
+        match self {
+            Source::Camera => Source::Developed,
+            Source::Developed => Source::Camera,
+        }
+    }
+}
+
+/// A cached image's identity: the shot and which of its images.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CacheKey {
+    pub index: usize,
+    pub source: Source,
+}
+
+/// One decode, in priority order. `path` is the file to decode (`Developed`:
+/// the RAW).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Want {
+    pub key: CacheKey,
+    pub path: PathBuf,
+    pub target: TargetSize,
+    pub thumb_first: bool, // filmstrip: try embedded EXIF thumbnail for instant first paint
+}
+
+/// Full-resolution source size per decoded image (`DecodeResult::source_dims`).
+/// Keyed by `CacheKey`, not path: a RAW's camera preview and its develop share
+/// one path but not one size.
+pub type DimsMap = HashMap<CacheKey, (u32, u32)>;
+
+/// Neighbours prefetched each side of the current shot.
+pub const PREFETCH_N: usize = 4;
+
+/// The fit decode's bounding box.
+pub const FIT_BOX: (u32, u32) = (1600, 1000);
 
 struct CacheEntry {
     image: Arc<DecodedImage>,
     bytes: usize,
 }
 
-/// Memory-budgeted LRU of fit-size RGBA textures, keyed by shot index.
+/// Memory-budgeted LRU of fit-size RGBA textures, keyed by shot index and source.
 /// Full-resolution decodes never enter here (they go to `FullCache`).
 pub struct LruCache {
     budget: usize,
     used: usize,
-    order: Vec<usize>, // front = LRU, back = MRU
-    map: HashMap<usize, CacheEntry>,
+    order: Vec<CacheKey>, // front = LRU, back = MRU
+    map: HashMap<CacheKey, CacheEntry>,
 }
 
 impl LruCache {
@@ -158,14 +204,14 @@ impl LruCache {
         }
     }
 
-    fn touch(&mut self, key: usize) {
+    fn touch(&mut self, key: CacheKey) {
         if let Some(pos) = self.order.iter().position(|&k| k == key) {
             self.order.remove(pos);
             self.order.push(key);
         }
     }
 
-    pub fn get(&mut self, key: usize) -> Option<Arc<DecodedImage>> {
+    pub fn get(&mut self, key: CacheKey) -> Option<Arc<DecodedImage>> {
         if self.map.contains_key(&key) {
             self.touch(key);
             self.map.get(&key).map(|e| e.image.clone())
@@ -174,7 +220,12 @@ impl LruCache {
         }
     }
 
-    pub fn put(&mut self, key: usize, image: Arc<DecodedImage>) {
+    /// Like `get`, without refreshing recency.
+    pub fn peek(&self, key: CacheKey) -> Option<Arc<DecodedImage>> {
+        self.map.get(&key).map(|e| e.image.clone())
+    }
+
+    pub fn put(&mut self, key: CacheKey, image: Arc<DecodedImage>) {
         let bytes = image.rgba.len();
         if let Some(old) = self.map.remove(&key) {
             self.used -= old.bytes;
@@ -197,7 +248,7 @@ impl LruCache {
         }
     }
 
-    pub fn contains(&self, key: usize) -> bool {
+    pub fn contains(&self, key: CacheKey) -> bool {
         self.map.contains_key(&key)
     }
 
@@ -239,8 +290,22 @@ pub fn prefetch_set(current: usize, n: usize, len: usize) -> Vec<usize> {
     out
 }
 
+/// Shared by every test module in pipeline.rs and ui.rs.
+#[cfg(test)]
+pub(crate) mod test_keys {
+    use super::*;
+
+    pub(crate) const C: Source = Source::Camera;
+    pub(crate) const D: Source = Source::Developed;
+
+    pub(crate) fn k(index: usize, source: Source) -> CacheKey {
+        CacheKey { index, source }
+    }
+}
+
 #[cfg(test)]
 mod cache_tests {
+    use super::test_keys::*;
     use super::*;
     use culler_core::decode::DecodedImage;
     use std::sync::Arc;
@@ -256,32 +321,72 @@ mod cache_tests {
     #[test]
     fn lru_evicts_least_recently_used_over_budget() {
         let mut c = LruCache::new(300);
-        c.put(0, img(100));
-        c.put(1, img(100));
-        c.put(2, img(100));
+        c.put(k(0, C), img(100));
+        c.put(k(1, C), img(100));
+        c.put(k(2, C), img(100));
         assert_eq!(c.len(), 3);
-        assert!(c.get(0).is_some()); // touch 0 -> now MRU; 1 becomes LRU
-        c.put(3, img(100)); // over budget -> evict LRU (1)
-        assert!(c.contains(0));
-        assert!(!c.contains(1));
-        assert!(c.contains(2));
-        assert!(c.contains(3));
+        assert!(c.get(k(0, C)).is_some()); // touch 0 -> now MRU; 1 becomes LRU
+        c.put(k(3, C), img(100)); // over budget -> evict LRU (1)
+        assert!(c.contains(k(0, C)));
+        assert!(!c.contains(k(1, C)));
+        assert!(c.contains(k(2, C)));
+        assert!(c.contains(k(3, C)));
         assert!(c.used_bytes() <= 300);
     }
 
     #[test]
     fn lru_get_absent_is_none() {
         let mut c = LruCache::new(100);
-        assert!(c.get(42).is_none());
+        assert!(c.get(k(42, C)).is_none());
     }
 
     #[test]
     fn lru_put_same_key_updates_not_duplicates() {
         let mut c = LruCache::new(1000);
-        c.put(7, img(100));
-        c.put(7, img(200));
+        c.put(k(7, C), img(100));
+        c.put(k(7, C), img(200));
         assert_eq!(c.len(), 1);
         assert_eq!(c.used_bytes(), 200);
+    }
+
+    #[test]
+    fn camera_entry_never_serves_developed() {
+        let mut c = LruCache::new(1000);
+        c.put(k(3, C), img(100));
+        assert!(c.get(k(3, D)).is_none() && !c.contains(k(3, D)) && c.peek(k(3, D)).is_none());
+        assert!(c.get(k(3, C)).is_some());
+    }
+
+    #[test]
+    fn developed_entry_never_serves_camera() {
+        let mut c = LruCache::new(1000);
+        c.put(k(3, D), img(100));
+        assert!(c.get(k(3, C)).is_none() && !c.contains(k(3, C)) && c.peek(k(3, C)).is_none());
+        assert!(c.get(k(3, D)).is_some());
+    }
+
+    #[test]
+    fn byte_accounting_unchanged_with_keys() {
+        let mut c = LruCache::new(300);
+        c.put(k(1, C), img(100));
+        c.put(k(1, D), img(100));
+        assert_eq!((c.len(), c.used_bytes()), (2, 200)); // two sources, two entries
+        c.put(k(1, C), img(50)); // same key: replaced, not duplicated
+        assert_eq!(c.used_bytes(), 150);
+        c.put(k(2, D), img(100));
+        c.put(k(3, D), img(100)); // 350 > 300: the LRU entry, (1, D), goes
+        assert!(!c.contains(k(1, D)) && c.contains(k(1, C)));
+        assert_eq!(c.used_bytes(), 250);
+    }
+
+    #[test]
+    fn peek_does_not_refresh_recency() {
+        let mut c = LruCache::new(200);
+        c.put(k(1, C), img(100));
+        c.put(k(2, C), img(100));
+        assert!(c.peek(k(1, C)).is_some());
+        c.put(k(3, C), img(100)); // (1, C) is still the LRU entry
+        assert!(!c.contains(k(1, C)) && c.contains(k(2, C)));
     }
 
     #[test]
@@ -294,7 +399,7 @@ mod cache_tests {
 }
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -302,21 +407,25 @@ use std::sync::mpsc::{Sender, channel};
 /// A job for a worker. `req` carries the generation for latest-wins dropping.
 pub struct DecodeRequest {
     pub req: Request,
-    pub path: PathBuf,
-    pub target: TargetSize,
-    pub thumb_first: bool, // filmstrip: try embedded EXIF thumbnail for instant first paint
+    pub want: Want,
 }
 
 /// A decoded result handed back to the event loop.
 pub struct DecodeResult {
     pub req: Request,
+    /// Which image of the shot this is.
+    pub source: Source,
     pub target: TargetSize,
     pub image: Arc<DecodedImage>,
-    /// The photo this result was decoded from.
-    pub path: PathBuf,
     /// Full-resolution oriented size; `None` for the EXIF-thumbnail fast path
     /// and for placeholders (neither knows the real source size).
     pub source_dims: Option<(u32, u32)>,
+}
+
+/// The EXIF-thumbnail first paint is a camera render: only a `Camera` want may
+/// take it (cached under a `Developed` key it would paint as "developed").
+fn takes_exif_thumbnail(w: &Want) -> bool {
+    w.thumb_first && w.key.source == Source::Camera
 }
 
 /// Marshal straight-RGBA8 into a `slint::Image` (the ONLY such conversion in the app).
@@ -361,40 +470,53 @@ impl Pipeline {
                     if Scheduler::is_stale(&job.req, generation.load(Ordering::SeqCst)) {
                         continue;
                     }
+                    let want = &job.want;
                     // Filmstrip fast path: embedded EXIF thumbnail first, refined later.
-                    if job.thumb_first
-                        && let Some(t) = embedded_thumbnail(&job.path)
+                    if takes_exif_thumbnail(want)
+                        && let Some(t) = embedded_thumbnail(&want.path)
                     {
                         on_ready(DecodeResult {
                             req: job.req,
-                            target: job.target,
+                            source: want.key.source,
+                            target: want.target,
                             image: Arc::new(t),
-                            path: job.path.clone(),
                             source_dims: None,
                         });
                     }
-                    match decode_with_source_dims(&job.path, job.target) {
-                        Ok((img, dims)) => on_ready(DecodeResult {
+                    // Developed jobs share this queue for now; they get their
+                    // own lane next.
+                    let decoded = match (want.key.source, want.target) {
+                        (Source::Camera, t) => decode_with_source_dims(&want.path, t).map(Some),
+                        (Source::Developed, TargetSize::Full) => {
+                            develop_with_source_dims_while(&want.path, TargetSize::Full, &|| {
+                                !Scheduler::is_stale(&job.req, generation.load(Ordering::SeqCst))
+                            })
+                        }
+                        (Source::Developed, t) => develop_with_source_dims(&want.path, t).map(Some),
+                    };
+                    match decoded {
+                        Ok(Some((img, dims))) => on_ready(DecodeResult {
                             req: job.req,
-                            target: job.target,
+                            source: want.key.source,
+                            target: want.target,
                             image: Arc::new(img),
-                            path: job.path.clone(),
                             source_dims: Some(dims),
                         }),
+                        Ok(None) => {} // abandoned: nobody wants it any more
                         Err(e) => {
                             // I1 follow-up: placeholder only for the current shot
                             // (thumb_first=false); neighbor tiles keep their
                             // embedded thumbnail or grey rather than being blacked out.
-                            if !job.thumb_first {
+                            if !want.thumb_first {
                                 on_ready(DecodeResult {
                                     req: job.req,
-                                    target: job.target,
+                                    source: want.key.source,
+                                    target: want.target,
                                     image: Arc::new(placeholder_image()),
-                                    path: job.path.clone(),
                                     source_dims: None,
                                 });
                             }
-                            eprintln!("decode {:?} failed: {:?}", job.path, e);
+                            eprintln!("decode {:?} failed: {:?}", want.path, e);
                         }
                     }
                 }
@@ -409,28 +531,27 @@ impl Pipeline {
     }
 
     /// Enqueue a request stamped with the current generation.
-    pub fn enqueue(&self, index: usize, path: PathBuf, target: TargetSize, thumb_first: bool) {
+    pub fn enqueue(&self, want: Want) {
         let r#gen = self.generation.load(Ordering::SeqCst);
         let _ = self.tx.send(DecodeRequest {
             req: Request {
-                index,
+                index: want.key.index,
                 generation: r#gen,
             },
-            path,
-            target,
-            thumb_first,
+            want,
         });
     }
 }
 
 /// Two-frame cache of full-resolution decodes (current + preloaded next), kept OUT
 /// of the fit-size LRU so a ~180 MB RGBA decode never evicts prefetched neighbors
-/// (§12). Keyed by (index, decode path) so a RAW/JPEG toggle never serves the
-/// wrong source. Oldest-inserted is evicted first.
+/// (§12). Keyed by (index, source): a RAF's camera preview and its develop share
+/// one path, and a toggle must never serve the wrong one. Oldest-inserted is
+/// evicted first.
 pub struct FullCache {
     cap: usize,
     /// Oldest first.
-    entries: Vec<(usize, PathBuf, Arc<DecodedImage>)>,
+    entries: Vec<(CacheKey, Arc<DecodedImage>)>,
 }
 
 impl FullCache {
@@ -441,28 +562,27 @@ impl FullCache {
         }
     }
 
-    /// The cached full decode of `path` at `index`, if any.
-    pub fn get(&self, index: usize, path: &Path) -> Option<Arc<DecodedImage>> {
+    /// The cached full decode for `key`, if any.
+    pub fn get(&self, key: CacheKey) -> Option<Arc<DecodedImage>> {
         self.entries
             .iter()
-            .find(|(i, p, _)| *i == index && p == path)
-            .map(|(_, _, img)| img.clone())
+            .find(|(k, _)| *k == key)
+            .map(|(_, img)| img.clone())
     }
 
-    /// Insert as newest; replaces an existing (index, path) entry, else evicts
-    /// the oldest at capacity.
-    pub fn put(&mut self, index: usize, path: PathBuf, img: Arc<DecodedImage>) {
-        self.entries
-            .retain(|(i, p, _)| !(*i == index && *p == path));
+    /// Insert as newest; replaces an existing `key` entry, else evicts the
+    /// oldest at capacity.
+    pub fn put(&mut self, key: CacheKey, img: Arc<DecodedImage>) {
+        self.entries.retain(|(k, _)| *k != key);
         if self.cap > 0 && self.entries.len() >= self.cap {
             self.entries.remove(0);
         }
-        self.entries.push((index, path, img));
+        self.entries.push((key, img));
     }
 
-    /// Drop every entry whose index is not in `keep` (any path).
-    pub fn retain_only(&mut self, keep: &[usize]) {
-        self.entries.retain(|(i, _, _)| keep.contains(i));
+    /// Drop every entry whose key is not in `keep`.
+    pub fn retain_only(&mut self, keep: &[CacheKey]) {
+        self.entries.retain(|(k, _)| keep.contains(k));
     }
 }
 
@@ -516,10 +636,10 @@ pub fn zoomed_paint(i: Interim, same: bool, painted: bool, showing_full: bool) -
     }
 }
 
-/// Shot indices whose full-res frames are worth holding (spec §3.6 memory
+/// Keys whose full-res frames are worth holding (spec §3.6 memory
 /// bound): the current one, plus the preload while zoomed. The delivery hop
 /// drops any other full decode rather than let a late one evict these.
-pub fn full_keep(cur: usize, preload: Option<usize>, zoomed: bool) -> Vec<usize> {
+pub fn full_keep(cur: CacheKey, preload: Option<CacheKey>, zoomed: bool) -> Vec<CacheKey> {
     let mut keep = vec![cur];
     if zoomed {
         keep.extend(preload);
@@ -531,18 +651,18 @@ pub fn full_keep(cur: usize, preload: Option<usize>, zoomed: bool) -> Vec<usize>
 /// `is_fresh_delivery` result. `real`: a decode of the file itself
 /// (`source_dims` known), not an EXIF thumbnail or a failed decode's
 /// placeholder.
-pub struct Delivery<'a> {
+pub struct Delivery {
     pub index: usize,
-    pub path: &'a Path,
+    pub source: Source,
     pub full: bool,
     pub fresh: bool,
     pub real: bool,
 }
 
 /// What the loupe is showing right now.
-pub struct Shown<'a> {
+pub struct Shown {
     pub index: usize,
-    pub path: &'a Path,
+    pub source: Source,
     pub zoomed: bool,
     pub showing_full: bool,
 }
@@ -555,7 +675,7 @@ pub struct Shown<'a> {
 /// overwrites a Full frame already on screen; a stale Fit paints only if it is
 /// the shown shot's own real decode (it replaces an EXIF-thumbnail interim).
 pub fn should_paint(d: &Delivery, now: &Shown) -> bool {
-    let shown = d.index == now.index && d.path == now.path;
+    let shown = d.index == now.index && d.source == now.source;
     if d.full {
         d.real && now.zoomed && shown && !now.showing_full
     } else if d.fresh {
@@ -566,10 +686,15 @@ pub fn should_paint(d: &Delivery, now: &Shown) -> bool {
 }
 
 /// Whether a full-res delivery may enter `FullCache`: a real decode (a cached
-/// placeholder would be served forever and never retried) of a shot in the
+/// placeholder would be served forever and never retried) of a key in the
 /// keep-set (R8).
-pub fn cache_full(d: &Delivery, keep: &[usize]) -> bool {
-    d.full && d.real && keep.contains(&d.index)
+pub fn cache_full(d: &Delivery, keep: &[CacheKey]) -> bool {
+    d.full
+        && d.real
+        && keep.contains(&CacheKey {
+            index: d.index,
+            source: d.source,
+        })
 }
 
 /// What `request_current` does to the mini-map while zoomed. It only ever
@@ -601,8 +726,8 @@ pub fn minimap_paint(fit_cached: bool, same: bool, painted: bool) -> MiniMapPain
 
 #[cfg(test)]
 mod full_cache_tests {
+    use super::test_keys::*;
     use super::*;
-    use std::path::Path;
 
     fn img() -> Arc<DecodedImage> {
         Arc::new(DecodedImage {
@@ -613,39 +738,42 @@ mod full_cache_tests {
     }
 
     #[test]
-    fn full_cache_misses_on_other_path() {
+    fn full_cache_misses_on_other_source() {
         let mut c = FullCache::new(2);
-        c.put(3, PathBuf::from("a.jpg"), img());
-        assert!(c.get(3, Path::new("a.jpg")).is_some());
-        assert!(c.get(3, Path::new("a.raf")).is_none());
-        assert!(c.get(4, Path::new("a.jpg")).is_none());
+        c.put(k(3, C), img());
+        assert!(c.get(k(3, C)).is_some());
+        assert!(c.get(k(3, D)).is_none());
+        assert!(c.get(k(4, C)).is_none());
     }
 
     #[test]
     fn full_cache_evicts_oldest_at_cap() {
         let mut c = FullCache::new(2);
-        c.put(1, PathBuf::from("1.jpg"), img());
-        c.put(2, PathBuf::from("2.jpg"), img());
-        c.put(3, PathBuf::from("3.jpg"), img());
-        assert!(c.get(1, Path::new("1.jpg")).is_none());
-        assert!(c.get(2, Path::new("2.jpg")).is_some());
-        assert!(c.get(3, Path::new("3.jpg")).is_some());
+        c.put(k(1, C), img());
+        c.put(k(2, C), img());
+        c.put(k(3, C), img());
+        assert!(c.get(k(1, C)).is_none());
+        assert!(c.get(k(2, C)).is_some());
+        assert!(c.get(k(3, C)).is_some());
         // Re-put counts as newest: 2 survives the next insert, 3 goes.
-        c.put(2, PathBuf::from("2.jpg"), img());
-        c.put(4, PathBuf::from("4.jpg"), img());
-        assert!(c.get(3, Path::new("3.jpg")).is_none());
-        assert!(c.get(2, Path::new("2.jpg")).is_some());
-        assert!(c.get(4, Path::new("4.jpg")).is_some());
+        c.put(k(2, C), img());
+        c.put(k(4, C), img());
+        assert!(c.get(k(3, C)).is_none());
+        assert!(c.get(k(2, C)).is_some());
+        assert!(c.get(k(4, C)).is_some());
     }
 
     #[test]
     fn retain_only_drops_others() {
         let mut c = FullCache::new(2);
-        c.put(1, PathBuf::from("1.jpg"), img());
-        c.put(2, PathBuf::from("2.jpg"), img());
-        c.retain_only(&[2, 9]);
-        assert!(c.get(1, Path::new("1.jpg")).is_none());
-        assert!(c.get(2, Path::new("2.jpg")).is_some());
+        c.put(k(1, C), img());
+        c.put(k(2, C), img());
+        c.retain_only(&[k(2, C), k(9, C)]);
+        assert!(c.get(k(1, C)).is_none());
+        assert!(c.get(k(2, C)).is_some());
+        // A key is (index, source): the other source of a kept index goes too.
+        c.retain_only(&[k(2, D)]);
+        assert!(c.get(k(2, C)).is_none());
     }
 
     #[test]
@@ -715,17 +843,20 @@ mod full_cache_tests {
 
     #[test]
     fn full_keep_is_current_plus_preload_only_while_zoomed() {
-        assert_eq!(full_keep(5, Some(6), true), vec![5, 6]);
-        assert_eq!(full_keep(5, None, true), vec![5]);
-        assert_eq!(full_keep(5, Some(6), false), vec![5]);
-        assert_eq!(full_keep(5, None, false), vec![5]);
+        assert_eq!(
+            full_keep(k(5, D), Some(k(6, D)), true),
+            vec![k(5, D), k(6, D)]
+        );
+        assert_eq!(full_keep(k(5, D), None, true), vec![k(5, D)]);
+        assert_eq!(full_keep(k(5, D), Some(k(6, D)), false), vec![k(5, D)]);
+        assert_eq!(full_keep(k(5, D), None, false), vec![k(5, D)]);
     }
 
     /// A real decode (source size known).
-    fn d<'a>(index: usize, path: &'a str, full: bool, fresh: bool) -> Delivery<'a> {
+    fn d(index: usize, source: Source, full: bool, fresh: bool) -> Delivery {
         Delivery {
             index,
-            path: Path::new(path),
+            source,
             full,
             fresh,
             real: true,
@@ -733,17 +864,17 @@ mod full_cache_tests {
     }
 
     /// An EXIF thumbnail or a failed decode's placeholder.
-    fn not_real<'a>(index: usize, path: &'a str, full: bool, fresh: bool) -> Delivery<'a> {
+    fn not_real(index: usize, source: Source, full: bool, fresh: bool) -> Delivery {
         Delivery {
             real: false,
-            ..d(index, path, full, fresh)
+            ..d(index, source, full, fresh)
         }
     }
 
-    fn now<'a>(index: usize, path: &'a str, zoomed: bool, showing_full: bool) -> Shown<'a> {
+    fn now(index: usize, source: Source, zoomed: bool, showing_full: bool) -> Shown {
         Shown {
             index,
-            path: Path::new(path),
+            source,
             zoomed,
             showing_full,
         }
@@ -752,42 +883,30 @@ mod full_cache_tests {
     #[test]
     fn full_paints_for_current_path_even_if_generation_old() {
         // fresh = false models a preload from an older generation.
-        assert!(should_paint(
-            &d(5, "5.jpg", true, false),
-            &now(5, "5.jpg", true, false)
-        ));
+        assert!(should_paint(&d(5, C, true, false), &now(5, C, true, false)));
     }
 
     #[test]
     fn full_never_paints_when_not_zoomed_or_other_index_or_path() {
-        let n = now(5, "5.jpg", true, false);
+        let n = now(5, C, true, false);
         assert!(!should_paint(
-            &d(5, "5.jpg", true, true),
-            &now(5, "5.jpg", false, false)
+            &d(5, C, true, true),
+            &now(5, C, false, false)
         ));
-        assert!(!should_paint(&d(6, "5.jpg", true, true), &n));
-        assert!(!should_paint(&d(5, "5.raf", true, true), &n));
+        assert!(!should_paint(&d(6, C, true, true), &n));
+        assert!(!should_paint(&d(5, D, true, true), &n));
     }
 
     #[test]
     fn fit_paints_when_fresh_unless_full_already_shown() {
         assert!(should_paint(
-            &d(5, "5.jpg", false, true),
-            &now(5, "5.jpg", false, false)
+            &d(5, C, false, true),
+            &now(5, C, false, false)
         ));
-        assert!(should_paint(
-            &d(5, "5.jpg", false, true),
-            &now(5, "5.jpg", true, false)
-        ));
-        assert!(!should_paint(
-            &d(5, "5.jpg", false, true),
-            &now(5, "5.jpg", true, true)
-        ));
+        assert!(should_paint(&d(5, C, false, true), &now(5, C, true, false)));
+        assert!(!should_paint(&d(5, C, false, true), &now(5, C, true, true)));
         // showing_full while not zoomed is stale state; Fit still paints.
-        assert!(should_paint(
-            &d(5, "5.jpg", false, true),
-            &now(5, "5.jpg", false, true)
-        ));
+        assert!(should_paint(&d(5, C, false, true), &now(5, C, false, true)));
     }
 
     #[test]
@@ -795,10 +914,7 @@ mod full_cache_tests {
         // The R5 duplicate request (flipping onto an in-flight preload): its
         // second result is the frame already up — no second ~180 MB marshal.
         for fresh in [false, true] {
-            assert!(!should_paint(
-                &d(5, "5.jpg", true, fresh),
-                &now(5, "5.jpg", true, true)
-            ));
+            assert!(!should_paint(&d(5, C, true, fresh), &now(5, C, true, true)));
         }
     }
 
@@ -806,19 +922,21 @@ mod full_cache_tests {
     fn failed_full_never_paints_or_caches() {
         // A failed full decode's placeholder must not cover a good fit, nor
         // be cached (it would be served forever, never retried).
-        let failed = not_real(5, "5.jpg", true, true);
-        assert!(!should_paint(&failed, &now(5, "5.jpg", true, false)));
-        assert!(!cache_full(&failed, &[5, 6]));
+        let failed = not_real(5, C, true, true);
+        assert!(!should_paint(&failed, &now(5, C, true, false)));
+        assert!(!cache_full(&failed, &[k(5, C), k(6, C)]));
     }
 
     #[test]
     fn cache_full_keeps_real_frames_in_the_keep_set_only() {
-        assert!(cache_full(&d(5, "5.jpg", true, false), &[5, 6]));
-        assert!(cache_full(&d(6, "6.jpg", true, true), &[5, 6]));
+        assert!(cache_full(&d(5, C, true, false), &[k(5, C), k(6, C)]));
+        assert!(cache_full(&d(6, C, true, true), &[k(5, C), k(6, C)]));
         // R8: a late full decode outside the keep-set is dropped.
-        assert!(!cache_full(&d(7, "7.jpg", true, true), &[5, 6]));
+        assert!(!cache_full(&d(7, C, true, true), &[k(5, C), k(6, C)]));
         // Fit results go to the LRU, never here.
-        assert!(!cache_full(&d(5, "5.jpg", false, true), &[5, 6]));
+        assert!(!cache_full(&d(5, C, false, true), &[k(5, C), k(6, C)]));
+        // The keep-set is keys: the other source of a kept index is not kept.
+        assert!(!cache_full(&d(5, D, true, true), &[k(5, C), k(6, C)]));
     }
 
     #[test]
@@ -828,31 +946,31 @@ mod full_cache_tests {
         // interim): paint it over the ~160 px mush. I2-safe: it is this
         // shot's file and never replaces a full frame.
         assert!(should_paint(
-            &d(5, "5.jpg", false, false),
-            &now(5, "5.jpg", true, false)
+            &d(5, C, false, false),
+            &now(5, C, true, false)
         ));
         assert!(should_paint(
-            &d(5, "5.jpg", false, false),
-            &now(5, "5.jpg", false, false)
+            &d(5, C, false, false),
+            &now(5, C, false, false)
         ));
     }
 
     #[test]
     fn stale_fit_never_paints_another_shot_a_thumbnail_or_over_full() {
-        let zoomed = now(5, "5.jpg", true, false);
+        let zoomed = now(5, C, true, false);
         // I2: another shot, or another file of this shot (RAW toggle).
-        assert!(!should_paint(&d(4, "4.jpg", false, false), &zoomed));
-        assert!(!should_paint(&d(5, "5.raf", false, false), &zoomed));
+        assert!(!should_paint(&d(4, C, false, false), &zoomed));
+        assert!(!should_paint(&d(5, D, false, false), &zoomed));
         // A stale thumbnail or placeholder is never better than what is up.
-        assert!(!should_paint(&not_real(5, "5.jpg", false, false), &zoomed));
+        assert!(!should_paint(&not_real(5, C, false, false), &zoomed));
         assert!(!should_paint(
-            &not_real(5, "5.jpg", false, false),
-            &now(5, "5.jpg", false, false)
+            &not_real(5, C, false, false),
+            &now(5, C, false, false)
         ));
         // Never over the full frame.
         assert!(!should_paint(
-            &d(5, "5.jpg", false, false),
-            &now(5, "5.jpg", true, true)
+            &d(5, C, false, false),
+            &now(5, C, true, true)
         ));
     }
 
@@ -909,6 +1027,60 @@ mod marshal_tests {
             (128, 128, 128),
             "placeholder must differ from grey_thumb's not-yet-decoded grey"
         );
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::test_keys::*;
+    use super::*;
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../culler-core/tests/fixtures")
+            .join(name)
+    }
+
+    #[test]
+    fn one_path_two_sources_two_dims() {
+        // A RAW-only DNG: its camera preview and its develop share one path, not one size.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = Pipeline::spawn(2, move |r: DecodeResult| {
+            let _ = tx.send(r);
+        });
+        let dng = fixture("synthetic_bayer.dng");
+        for source in [C, D] {
+            p.enqueue(Want {
+                key: k(0, source),
+                path: dng.clone(),
+                target: TargetSize::Fit(1600, 1000),
+                thumb_first: false,
+            });
+        }
+        let mut dims = HashMap::new();
+        for _ in 0..2 {
+            let r = rx.recv_timeout(Duration::from_secs(60)).expect("a result");
+            dims.insert(r.source, r.source_dims);
+        }
+        assert_eq!(dims[&C], Some((74, 112))); // oriented camera preview
+        assert_eq!(dims[&D], Some((148, 224))); // oriented develop crop
+    }
+
+    #[test]
+    fn exif_thumbnail_fast_path_is_camera_only() {
+        let w = |source, thumb_first| Want {
+            key: k(1, source),
+            path: "/s/1.RAF".into(),
+            target: TargetSize::Fit(1600, 1000),
+            thumb_first,
+        };
+        assert!(takes_exif_thumbnail(&w(C, true)));
+        assert!(!takes_exif_thumbnail(&w(C, false)));
+        // A RAF's EXIF thumbnail is a camera render: cached under the Developed key it
+        // would paint as "developed" under an accent badge.
+        assert!(!takes_exif_thumbnail(&w(D, true)));
     }
 }
 
