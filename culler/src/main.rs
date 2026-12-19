@@ -218,7 +218,8 @@ impl ShellState {
     /// with no visible window. The previous session is dropped only after the
     /// new one is up — dropping a `CullingUi` frees its 512 MB decode cache and
     /// closes its decode channel, which is what makes the three worker threads
-    /// exit (`pipeline.rs`: "channel closed -> exit").
+    /// exit (`pipeline.rs`: "channel closed -> exit"). `Drop for Pipeline` also
+    /// closes the develop lane; its in-flight develop gives up at its next checkpoint.
     ///
     /// Takes `&Rc<Self>` because a later task hands the built UI a weak
     /// self-reference for the post-apply return.
@@ -482,13 +483,18 @@ fn build_culling_ui(
                         // second texture of the full frame.
                         ui::set_loupe(&app, &res.image);
                         let mut sh = shown_w.lock().unwrap();
+                        let source_changed = sh.painted != Some(res.source);
                         sh.painted = Some(res.source);
                         sh.showing_full = true;
                         drop(sh);
-                        // The HUD follows the painted source; the hop reaches
+                        // The HUD follows the painted source; refresh only when
+                        // that changed (a refresh rebuilds the filmstrip, which
+                        // JPEG mode must not pay for). The hop reaches
                         // `refresh_view` through the callback, and only with
                         // no guard held (it locks the same mutexes).
-                        app.invoke_thumbs_updated();
+                        if source_changed {
+                            app.invoke_thumbs_updated();
+                        }
                     }
                 } else {
                     cache_w.lock().unwrap().put(key, res.image.clone());
