@@ -1,7 +1,9 @@
 //! UI glue: pure view-model helpers + Slint model population. Wired by main (Task 11).
 
 use crate::input::{Filter, passes};
-use crate::pipeline::{CacheKey, FIT_BOX, PREFETCH_N, Source, Want, prefetch_set, to_slint_image};
+use crate::pipeline::{
+    CacheKey, FIT_BOX, PREFETCH_N, Source, Want, layout_source, prefetch_set, to_slint_image,
+};
 use crate::zoom::{self, ZoomState};
 use culler_core::decode::{DecodedImage, TargetSize};
 use culler_core::model::{Decision, Session, Shot};
@@ -366,8 +368,10 @@ pub struct HudText {
     pub has_raw: bool,
     /// Whether the current shot has NO JPEG (drives the amber "RAW ONLY" badge).
     pub raw_only: bool,
-    /// Whether the loupe is currently showing the RAW (drives the accent badge).
+    /// Whether the image on screen is the developed RAW (drives the accent badge).
     pub showing_raw: bool,
+    /// Whether the developed RAW is wanted but not on screen yet (drives the dim `RAW…` badge).
+    pub raw_pending: bool,
     /// "{current+1}/{len}", 1-based for display; "0/0" when the session has no shots.
     pub position: String,
     /// EXIF line "1/250s · ƒ2.8 · ISO 400 · 85mm" (DESIGN §4 1b); empty when the
@@ -375,7 +379,16 @@ pub struct HudText {
     pub exif: String,
 }
 
-pub fn hud_text(session: &Session, filter: Filter, show_raw: bool) -> HudText {
+/// `wanted`: the source the current shot is routed to; `painted`: the source
+/// of the image on screen when it is this shot's (`None` otherwise). The HUD
+/// names the image on screen (`layout_source`), not the mode: after `r` it
+/// keeps the old file's name and a pending badge until the new image paints.
+pub fn hud_text(
+    session: &Session,
+    filter: Filter,
+    wanted: Source,
+    painted: Option<Source>,
+) -> HudText {
     let d = session.decision(session.current);
     let tier = match d.tier {
         None => "Rest".to_string(),
@@ -399,9 +412,10 @@ pub fn hud_text(session: &Session, filter: Filter, show_raw: bool) -> HudText {
     }
     .to_string();
     let current_shot = session.shots.get(session.current);
-    let (filename, has_raw, raw_only, showing_raw) = match current_shot {
+    let (filename, has_raw, raw_only, showing_raw, raw_pending) = match current_shot {
         Some(s) => {
-            let (shown, source) = request_for(s, show_raw, false);
+            let hud_source = layout_source(wanted, painted);
+            let (shown, _) = request_for(s, hud_source == Source::Developed, false);
             let filename = shown
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -410,10 +424,11 @@ pub fn hud_text(session: &Session, filter: Filter, show_raw: bool) -> HudText {
                 filename,
                 s.raw.is_some(),
                 s.is_raw_only(),
-                source == Source::Developed,
+                painted == Some(Source::Developed),
+                wanted == Source::Developed && painted != Some(Source::Developed),
             )
         }
-        None => (String::new(), false, false, false),
+        None => (String::new(), false, false, false, false),
     };
     let position = if session.shots.is_empty() {
         "0/0".to_string()
@@ -434,6 +449,7 @@ pub fn hud_text(session: &Session, filter: Filter, show_raw: bool) -> HudText {
         has_raw,
         raw_only,
         showing_raw,
+        raw_pending,
         position,
         exif,
     }
@@ -538,7 +554,7 @@ mod hud_tests {
     #[test]
     fn hud_text_reports_tier_counts_and_progress() {
         let s = mk(&[Some(Tier::Keep), Some(Tier::Reject), None]);
-        let h = hud_text(&s, Filter::All, false);
+        let h = hud_text(&s, Filter::All, Source::Camera, None);
         assert_eq!(h.tier, "Keep"); // current @0
         assert!(h.counts.contains("keep 1"));
         assert!(h.counts.contains("reject 1"));
@@ -553,7 +569,7 @@ mod hud_tests {
     fn hud_text_shows_rest_for_undecided_current() {
         let mut s = mk(&[None, None]);
         s.current = 0;
-        let h = hud_text(&s, Filter::Keep, false);
+        let h = hud_text(&s, Filter::Keep, Source::Camera, None);
         assert_eq!(h.tier, "Rest");
         assert_eq!(h.filter_label, "filter: >=Keep");
     }
@@ -568,7 +584,7 @@ mod hud_tests {
             pending_apply: None,
             undo: Vec::new(),
         };
-        let h = hud_text(&s, Filter::All, false);
+        let h = hud_text(&s, Filter::All, Source::Camera, None);
         assert_eq!(h.position, "0/0");
         assert_eq!(h.tier, "Rest");
     }
@@ -696,18 +712,19 @@ mod raw_source_tests {
     fn hud_text_reports_raw_state_and_shown_filename() {
         // RAF-only, RAW mode off: the camera preview, filename still the .RAF.
         let raf = || one_shot_session(shot(None, Some("/s/DSCF1.RAF")));
-        let h = hud_text(&raf(), Filter::All, false);
+        let h = hud_text(&raf(), Filter::All, C, Some(C));
         assert!(h.has_raw && h.raw_only && !h.showing_raw);
         assert_eq!(h.filename, "DSCF1.RAF");
         // RAF-only, RAW mode on: developed.
-        let h = hud_text(&raf(), Filter::All, true);
+        let h = hud_text(&raf(), Filter::All, D, Some(D));
         assert!(h.has_raw && h.raw_only && h.showing_raw);
         assert_eq!(h.filename, "DSCF1.RAF");
         // Pair, prefer JPEG: showing JPEG, filename the .JPG.
         let hp = hud_text(
             &one_shot_session(shot(Some("/s/DSCF2.JPG"), Some("/s/DSCF2.RAF"))),
             Filter::All,
-            false,
+            C,
+            Some(C),
         );
         assert!(hp.has_raw && !hp.raw_only && !hp.showing_raw);
         assert_eq!(hp.filename, "DSCF2.JPG");
@@ -715,10 +732,41 @@ mod raw_source_tests {
         let hr = hud_text(
             &one_shot_session(shot(Some("/s/DSCF2.JPG"), Some("/s/DSCF2.RAF"))),
             Filter::All,
-            true,
+            D,
+            Some(D),
         );
         assert!(hr.showing_raw);
         assert_eq!(hr.filename, "DSCF2.RAF");
+    }
+
+    #[test]
+    fn hud_pending_then_accent() {
+        let s = one_shot_session(shot(Some("/s/DSCF2.JPG"), Some("/s/DSCF2.RAF")));
+        let h = hud_text(&s, Filter::All, D, Some(C)); // r pressed, develop on its way
+        assert!(h.raw_pending && !h.showing_raw);
+        assert_eq!(h.filename, "DSCF2.JPG");
+        let h = hud_text(&s, Filter::All, D, Some(D)); // the develop painted
+        assert!(!h.raw_pending && h.showing_raw);
+        assert_eq!(h.filename, "DSCF2.RAF");
+        // RAW-only: the amber flag stays in every state.
+        let r = one_shot_session(shot(None, Some("/s/IMG_1.CR3")));
+        let h = hud_text(&r, Filter::All, D, Some(C));
+        assert!(h.raw_only && h.raw_pending && !h.showing_raw);
+        assert!(hud_text(&r, Filter::All, D, Some(D)).showing_raw);
+        assert!(!hud_text(&r, Filter::All, C, Some(C)).raw_pending);
+    }
+
+    #[test]
+    fn filename_follows_painted_source() {
+        let s = one_shot_session(shot(Some("/s/DSCF2.JPG"), Some("/s/DSCF2.RAF")));
+        // r back to the JPEG: the develop stays up until the JPEG paints.
+        let h = hud_text(&s, Filter::All, C, Some(D));
+        assert_eq!(h.filename, "DSCF2.RAF");
+        assert!(h.showing_raw && !h.raw_pending);
+        // Nothing of this shot up yet (just landed): name the file on its way.
+        assert_eq!(hud_text(&s, Filter::All, D, None).filename, "DSCF2.RAF");
+        assert!(hud_text(&s, Filter::All, D, None).raw_pending);
+        assert_eq!(hud_text(&s, Filter::All, C, None).filename, "DSCF2.JPG");
     }
 
     const F: TargetSize = TargetSize::Fit(1600, 1000);

@@ -27,7 +27,8 @@ use input::{
 };
 use pipeline::{
     CacheKey, Delivery, DimsMap, FullCache, MiniMapPaint, Pipeline, Shown, Source, ZoomedPaint,
-    cache_full, full_keep, interim, minimap_paint, should_paint, to_slint_image, zoomed_paint,
+    cache_full, full_keep, interim, layout_source, minimap_paint, should_paint, to_slint_image, up,
+    zoomed_paint,
 };
 use startup::{Cli, reattach, resolve_buckets, validate_buckets};
 use std::cell::{Cell, RefCell};
@@ -41,19 +42,22 @@ const CACHE_BUDGET: usize = 512 * 1024 * 1024; // 512 MB of fit-size textures
 
 /// What the loupe is meant to show, as the delivery hop's paint rule
 /// (`pipeline::should_paint`) needs it. `index`/`source` are the shot and image
-/// `request_current` last asked for, `zoomed` mirrors `ZoomState::active` (every
-/// flip of it goes through `request_current`). `painted` says the image on
-/// screen is one of THAT shot (an unzoomed navigation with no cached fit
-/// leaves the previous shot up until the decode lands), and `showing_full`
-/// that it is that image's full-resolution decode. `full_keep` is the shots
-/// whose full-res frames may enter `FullCache` (`pipeline::full_keep`).
+/// `request_current` last asked for (the wanted source), `zoomed` mirrors
+/// `ZoomState::active` (every flip of it goes through `request_current`).
+/// `painted` is the source of the image on screen when it is one of THAT shot
+/// (it differs from `source` between `r` and the new image painting), `None`
+/// when the screen shows another shot or nothing (an unzoomed navigation with
+/// no cached fit leaves the previous shot up until the decode lands);
+/// `showing_full` says it is that image's full-resolution decode. `full_keep`
+/// is the keys (shot + source) whose full-res frames may enter `FullCache`
+/// (`pipeline::full_keep`).
 /// Event-loop state, but behind an `Arc<Mutex>` because the `Pipeline::spawn`
 /// closure that reads it must be `Send`.
 struct LoupeShown {
     index: usize,
     source: Source,
     zoomed: bool,
-    painted: bool,
+    painted: Option<Source>,
     showing_full: bool,
     full_keep: Vec<CacheKey>,
 }
@@ -64,6 +68,7 @@ impl LoupeShown {
             index: self.index,
             source: self.source,
             zoomed: self.zoomed,
+            painted: self.painted,
             showing_full: self.showing_full,
         }
     }
@@ -80,16 +85,16 @@ fn viewport(app: &AppWindow) -> zoom::Size {
     }
 }
 
-/// The size of the image the loupe is meant to show (`DimsMap` entry of the
-/// shot and source `request_current` last asked for), once a decode of it has
-/// reported one.
+/// The size of the image the loupe lays out against (`DimsMap` entry of the
+/// shot `request_current` last asked for, at the painted source —
+/// `layout_source`), once a decode of it has reported one.
 fn shown_dims(shown: &Mutex<LoupeShown>, dims: &Mutex<DimsMap>) -> Option<(u32, u32)> {
     // Copy the key out: never hold both locks.
     let key = {
         let sh = shown.lock().unwrap();
         CacheKey {
             index: sh.index,
-            source: sh.source,
+            source: layout_source(sh.source, sh.painted),
         }
     };
     dims.lock().unwrap().get(&key).copied()
@@ -350,7 +355,7 @@ fn build_culling_ui(
         index: usize::MAX,
         source: Source::Camera,
         zoomed: false,
-        painted: false,
+        painted: None,
         showing_full: false,
         full_keep: Vec::new(),
     }));
@@ -457,15 +462,20 @@ fn build_culling_ui(
                         // second texture of the full frame.
                         ui::set_loupe(&app, &res.image);
                         let mut sh = shown_w.lock().unwrap();
-                        sh.painted = true;
+                        sh.painted = Some(res.source);
                         sh.showing_full = true;
+                        drop(sh);
+                        // The HUD follows the painted source; the hop reaches
+                        // `refresh_view` through the callback, and only with
+                        // no guard held (it locks the same mutexes).
+                        app.invoke_thumbs_updated();
                     }
                 } else {
                     cache_w.lock().unwrap().put(key, res.image.clone());
                     if paint {
                         let image = ui::set_loupe(&app, &res.image);
                         let mut sh = shown_w.lock().unwrap();
-                        sh.painted = true;
+                        sh.painted = Some(res.source);
                         sh.showing_full = false;
                         drop(sh);
                         app.set_minimap_image(image); // same texture, no copy
@@ -548,19 +558,22 @@ fn build_culling_ui(
                 // screen — an unzoomed navigation with no cached fit leaves
                 // the previous shot up until its decode lands — which is what
                 // `painted` tracks.
-                let (same, painted, showing_full) = {
+                // Same shot, other source (`r`): that image is still this
+                // shot's and still on screen, so `painted` stays (`Up::OtherSource`).
+                let (same, on_screen) = {
                     let mut sh = shown.lock().unwrap();
-                    let same = sh.index == cur && sh.source == source;
-                    let before = (same, sh.painted, sh.showing_full);
-                    if !same {
+                    let same_shot = sh.index == cur;
+                    let same = same_shot && sh.source == source;
+                    let on_screen = up(same_shot, sh.painted, sh.showing_full, source);
+                    if !same_shot {
                         // Whatever is up is another shot's.
-                        sh.painted = false;
+                        sh.painted = None;
                         sh.showing_full = false;
                     }
                     sh.index = cur;
                     sh.source = source;
                     sh.zoomed = z.active;
-                    before
+                    (same, on_screen)
                 };
                 // Leftover wheel travel was scrolled at another photo or
                 // zoom: drop it on navigation and on leaving zoom.
@@ -584,7 +597,7 @@ fn build_culling_ui(
                 let keep = full_keep(cur_key, preload_key, z.active);
                 full.lock().unwrap().retain_only(&keep);
                 shown.lock().unwrap().full_keep = keep;
-                let mark = |painted: bool, full: bool| {
+                let mark = |painted: Option<Source>, full: bool| {
                     let mut sh = shown.lock().unwrap();
                     sh.painted = painted;
                     sh.showing_full = full;
@@ -599,22 +612,22 @@ fn build_culling_ui(
                     if let Some(app) = app_w.upgrade() {
                         let mut fit_up = None;
                         let i = interim(full_img.is_some(), fit_img.is_some());
-                        match zoomed_paint(i, same, painted, showing_full) {
+                        match zoomed_paint(i, on_screen) {
                             ZoomedPaint::Full => {
                                 if let Some(img) = &full_img {
                                     ui::set_loupe(&app, img);
-                                    mark(true, true);
+                                    mark(Some(source), true);
                                 }
                             }
                             ZoomedPaint::Fit => {
                                 if let Some(img) = &fit_img {
                                     fit_up = Some(ui::set_loupe(&app, img));
-                                    mark(true, false);
+                                    mark(Some(source), false);
                                 }
                             }
                             ZoomedPaint::Clear => {
                                 ui::clear_loupe(&app);
-                                mark(false, false);
+                                mark(None, false);
                             }
                             // Already up (e.g. its full frame: skip a ~180 MB
                             // re-marshal).
@@ -622,7 +635,7 @@ fn build_culling_ui(
                         }
                         // Mini-map: this shot's fit decode only, never the
                         // full-res frame.
-                        match minimap_paint(fit_img.is_some(), same, painted) {
+                        match minimap_paint(fit_img.is_some(), on_screen) {
                             MiniMapPaint::Fit => {
                                 if let Some(img) = &fit_img {
                                     let thumb = fit_up.unwrap_or_else(|| to_slint_image(img));
@@ -641,7 +654,7 @@ fn build_culling_ui(
                         && let Some(img) = cache.lock().unwrap().get(cur_key)
                     {
                         app.set_minimap_image(ui::set_loupe(&app, &img));
-                        mark(true, false);
+                        mark(Some(source), false);
                     }
                 }
                 // The decodes, in priority order: current (fit first while
@@ -680,11 +693,20 @@ fn build_culling_ui(
         let filter = filter.clone();
         let show_raw = show_raw.clone();
         let cache = cache.clone();
+        let shown = shown.clone();
         let app_w = app.as_weak();
         move || {
             let Some(app) = app_w.upgrade() else { return };
             let s = session.borrow();
-            let h = ui::hud_text(&s, *filter.borrow(), show_raw.get());
+            // Placeholder until develop failures are remembered.
+            let wanted = s.shots.get(s.current).map_or(Source::Camera, |shot| {
+                ui::request_for(shot, show_raw.get(), false).1
+            });
+            let painted = {
+                let sh = shown.lock().unwrap();
+                (sh.index == s.current).then_some(sh.painted).flatten()
+            };
+            let h = ui::hud_text(&s, *filter.borrow(), wanted, painted);
             app.set_hud_tier(h.tier.into());
             app.set_hud_tags(h.tags.into());
             app.set_hud_counts(h.counts.into());
@@ -693,6 +715,7 @@ fn build_culling_ui(
             app.set_hud_filename(h.filename.into());
             app.set_hud_has_raw(h.has_raw);
             app.set_hud_showing_raw(h.showing_raw);
+            app.set_hud_raw_pending(h.raw_pending);
             app.set_hud_raw_only(h.raw_only);
             app.set_hud_position(h.position.into());
             app.set_hud_exif(h.exif.into());

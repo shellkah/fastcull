@@ -859,21 +859,50 @@ pub enum ZoomedPaint {
     Keep,
 }
 
-/// The zoomed paint decision. `same`: the request is for the shot + file
-/// already requested. `painted` / `showing_full`: the loupe holds an image of
-/// that shot / its full-res frame (as last recorded). What is on screen counts
-/// only when `same` — after a navigation it is the previous shot, however it
-/// got there, so it is replaced or blanked, never kept.
-pub fn zoomed_paint(i: Interim, same: bool, painted: bool, showing_full: bool) -> ZoomedPaint {
-    let painted = same && painted;
-    if painted && showing_full {
+/// What is on screen, as it bears on the request being made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Up {
+    /// Another shot, or nothing: replace or blank it, never keep it.
+    Nothing,
+    /// This shot, but the other source's image (`r` pressed, the wanted
+    /// source not painted yet): keep it until the wanted one paints.
+    OtherSource,
+    /// The wanted source's fit decode.
+    Fit,
+    /// The wanted source's full-res frame.
+    Full,
+}
+
+/// Read what is up for a request of `wanted`. `same_shot`: the request is for
+/// the shot already requested. `painted` / `showing_full`: the source of the
+/// image the loupe holds (`None`: another shot's, or nothing) and whether it
+/// is a full-res frame, as last recorded. After a navigation what is on screen
+/// is the previous shot, however it got there, so it counts as `Nothing`.
+pub fn up(same_shot: bool, painted: Option<Source>, showing_full: bool, wanted: Source) -> Up {
+    match painted {
+        Some(p) if same_shot && p != wanted => Up::OtherSource,
+        Some(_) if same_shot && showing_full => Up::Full,
+        Some(_) if same_shot => Up::Fit,
+        _ => Up::Nothing,
+    }
+}
+
+/// Which source's dims lay out the zoom: the painted image's, so `r` while
+/// zoomed keeps the other source in place until the wanted one paints.
+pub fn layout_source(wanted: Source, painted: Option<Source>) -> Source {
+    painted.unwrap_or(wanted)
+}
+
+/// The zoomed paint decision (see `Up`).
+pub fn zoomed_paint(i: Interim, up: Up) -> ZoomedPaint {
+    if up == Up::Full {
         return ZoomedPaint::Keep; // the sharpest image is already up
     }
     match i {
         Interim::Full => ZoomedPaint::Full,
         Interim::Fit => ZoomedPaint::Fit,
-        Interim::Clear if painted => ZoomedPaint::Keep,
-        Interim::Clear => ZoomedPaint::Clear,
+        Interim::Clear if up == Up::Nothing => ZoomedPaint::Clear,
+        Interim::Clear => ZoomedPaint::Keep,
     }
 }
 
@@ -900,29 +929,36 @@ pub struct Delivery {
     pub real: bool,
 }
 
-/// What the loupe is showing right now.
+/// What the loupe is showing right now. `source` is the wanted one;
+/// `painted` the source of the image on screen when it is this shot's, `None`
+/// when the screen shows another shot or nothing.
 pub struct Shown {
     pub index: usize,
     pub source: Source,
     pub zoomed: bool,
+    pub painted: Option<Source>,
     pub showing_full: bool,
 }
 
-/// Whether a delivery may paint. Full ignores generation on purpose: an in-flight
-/// preload that lands after the user navigated onto it paints rather than being
+/// Whether a delivery may paint. Only the wanted shot + source ever does: a
+/// camera image never paints while the developed RAW is wanted (no JPEG flash
+/// before the RAW). Full ignores generation on purpose: an in-flight preload
+/// that lands after the user navigated onto it paints rather than being
 /// decoded twice — but only once (an R5 duplicate's second result would be a
 /// second ~180 MB marshal of the frame already up), and never a failed decode's
 /// placeholder over a good fit. Fit keeps the I2 freshness rule and never
-/// overwrites a Full frame already on screen; a stale Fit paints only if it is
-/// the shown shot's own real decode (it replaces an EXIF-thumbnail interim).
+/// overwrites a wanted-source Full frame already on screen; a stale Fit paints
+/// only if it is the wanted shot's own real decode (it replaces an
+/// EXIF-thumbnail interim, or a develop that kept its old request stamp).
 pub fn should_paint(d: &Delivery, now: &Shown) -> bool {
-    let shown = d.index == now.index && d.source == now.source;
+    let wanted = d.index == now.index && d.source == now.source;
+    let full_up = now.painted == Some(now.source) && now.showing_full;
     if d.full {
-        d.real && now.zoomed && shown && !now.showing_full
+        d.real && now.zoomed && wanted && !full_up
     } else if d.fresh {
-        !(now.zoomed && now.showing_full)
+        wanted && !(now.zoomed && full_up)
     } else {
-        d.real && shown && !now.showing_full
+        d.real && wanted && !full_up
     }
 }
 
@@ -951,17 +987,17 @@ pub enum MiniMapPaint {
     Clear,
 }
 
-/// `same` / `painted` as for `zoomed_paint`, read before this request paints:
-/// while this shot is up, every paint of it also set the mini-map to its fit
-/// (or left it empty), so keeping it is safe; after a navigation it holds the
-/// previous shot's.
-pub fn minimap_paint(fit_cached: bool, same: bool, painted: bool) -> MiniMapPaint {
+/// `up` as for `zoomed_paint`, read before this request paints: while this
+/// shot is up (either source), every paint of it also set the mini-map to its
+/// fit (or left it empty), so keeping it is safe; after a navigation it holds
+/// the previous shot's.
+pub fn minimap_paint(fit_cached: bool, up: Up) -> MiniMapPaint {
     if fit_cached {
         MiniMapPaint::Fit
-    } else if same && painted {
-        MiniMapPaint::Keep
-    } else {
+    } else if up == Up::Nothing {
         MiniMapPaint::Clear
+    } else {
+        MiniMapPaint::Keep
     }
 }
 
@@ -1034,18 +1070,11 @@ mod full_cache_tests {
         // Navigation (`!same`): whatever is up — even a full frame — is the
         // previous shot's, so it is replaced or blanked.
         for (painted, full) in [(false, false), (true, false), (true, true)] {
-            assert_eq!(
-                zoomed_paint(Interim::Clear, false, painted, full),
-                ZoomedPaint::Clear
-            );
-            assert_eq!(
-                zoomed_paint(Interim::Fit, false, painted, full),
-                ZoomedPaint::Fit
-            );
-            assert_eq!(
-                zoomed_paint(Interim::Full, false, painted, full),
-                ZoomedPaint::Full
-            );
+            let u = up(false, painted.then_some(D), full, D);
+            assert_eq!(u, Up::Nothing);
+            assert_eq!(zoomed_paint(Interim::Clear, u), ZoomedPaint::Clear);
+            assert_eq!(zoomed_paint(Interim::Fit, u), ZoomedPaint::Fit);
+            assert_eq!(zoomed_paint(Interim::Full, u), ZoomedPaint::Full);
         }
     }
 
@@ -1053,33 +1082,66 @@ mod full_cache_tests {
     fn zoomed_paint_blanks_a_stale_screen_on_the_same_request() {
         // The review repro: unzoomed nav to B with no fit cached leaves A up
         // (`same` but not `painted`); Z / + / wheel must blank, not zoom A.
-        assert_eq!(
-            zoomed_paint(Interim::Clear, true, false, false),
-            ZoomedPaint::Clear
-        );
         // Stale `showing_full` without `painted` is not trusted either.
-        assert_eq!(
-            zoomed_paint(Interim::Clear, true, false, true),
-            ZoomedPaint::Clear
-        );
+        for full in [false, true] {
+            let u = up(true, None, full, D);
+            assert_eq!(u, Up::Nothing);
+            assert_eq!(zoomed_paint(Interim::Clear, u), ZoomedPaint::Clear);
+        }
     }
 
     #[test]
     fn zoomed_paint_keeps_this_shot_when_nothing_better_is_cached() {
         // E.g. Z on a shot whose fit is up but already left the LRU.
         assert_eq!(
-            zoomed_paint(Interim::Clear, true, true, false),
+            zoomed_paint(Interim::Clear, up(true, Some(D), false, D)),
             ZoomedPaint::Keep
         );
         // Its full frame is up: never re-marshal it or downgrade to the fit.
         for i in [Interim::Full, Interim::Fit, Interim::Clear] {
-            assert_eq!(zoomed_paint(i, true, true, true), ZoomedPaint::Keep);
+            assert_eq!(
+                zoomed_paint(i, up(true, Some(D), true, D)),
+                ZoomedPaint::Keep
+            );
         }
         // A fit is up but a full frame is cached: upgrade.
         assert_eq!(
-            zoomed_paint(Interim::Full, true, true, false),
+            zoomed_paint(Interim::Full, up(true, Some(D), false, D)),
             ZoomedPaint::Full
         );
+    }
+
+    #[test]
+    fn up_reads_what_is_on_screen_for_this_request() {
+        assert_eq!(up(false, Some(D), true, D), Up::Nothing); // another shot
+        assert_eq!(up(true, None, false, D), Up::Nothing);
+        assert_eq!(up(true, Some(C), true, D), Up::OtherSource); // r: the JPEG's frame is up
+        assert_eq!(up(true, Some(D), false, D), Up::Fit);
+        assert_eq!(up(true, Some(D), true, D), Up::Full);
+    }
+
+    #[test]
+    fn zoomed_r_keeps_the_other_source_up() {
+        assert_eq!(
+            zoomed_paint(Interim::Clear, Up::OtherSource),
+            ZoomedPaint::Keep
+        ); // never blank
+        assert_eq!(
+            zoomed_paint(Interim::Fit, Up::OtherSource),
+            ZoomedPaint::Fit
+        ); // a cached develop paints at once
+        assert_eq!(
+            zoomed_paint(Interim::Full, Up::OtherSource),
+            ZoomedPaint::Full
+        );
+        assert_eq!(minimap_paint(false, Up::OtherSource), MiniMapPaint::Keep);
+    }
+
+    #[test]
+    fn layout_follows_the_painted_source() {
+        assert_eq!(layout_source(D, Some(C)), C); // r while zoomed: lay out the JPEG still up
+        assert_eq!(layout_source(D, None), D);
+        assert_eq!(layout_source(D, Some(D)), D);
     }
 
     #[test]
@@ -1117,8 +1179,93 @@ mod full_cache_tests {
             index,
             source,
             zoomed,
+            painted: Some(source),
             showing_full,
         }
+    }
+
+    /// Index 5, the wanted `source`, with `painted` on screen.
+    fn at5(source: Source, painted: Option<Source>, zoomed: bool, showing_full: bool) -> Shown {
+        Shown {
+            index: 5,
+            source,
+            zoomed,
+            painted,
+            showing_full,
+        }
+    }
+
+    fn del5(source: Source, full: bool, fresh: bool) -> Delivery {
+        d(5, source, full, fresh)
+    }
+
+    #[test]
+    fn should_paint_matrix() {
+        // Developed over the camera image after r: unzoomed; zoomed, its fit over the camera's full
+        // frame (a soft true image beats a sharp one under a pending badge); zoomed, its full frame.
+        assert!(should_paint(
+            &del5(D, false, true),
+            &at5(D, Some(C), false, false)
+        ));
+        assert!(should_paint(
+            &del5(D, false, true),
+            &at5(D, Some(C), true, true)
+        ));
+        assert!(should_paint(
+            &del5(D, true, false),
+            &at5(D, Some(C), true, true)
+        ));
+        // A camera image never paints while the developed RAW is wanted: over a develop,
+        // over the previous shot (no JPEG flash when landing in RAW mode), fresh or not.
+        for fresh in [false, true] {
+            for full in [false, true] {
+                assert!(!should_paint(
+                    &del5(C, full, fresh),
+                    &at5(D, Some(D), true, false)
+                ));
+                assert!(!should_paint(
+                    &del5(C, full, fresh),
+                    &at5(D, None, false, false)
+                ));
+            }
+        }
+        // r back to the JPEG: the camera image paints over the develop.
+        assert!(should_paint(
+            &del5(C, false, true),
+            &at5(C, Some(D), false, false)
+        ));
+        // A developed fit never covers the developed full frame.
+        assert!(!should_paint(
+            &del5(D, false, true),
+            &at5(D, Some(D), true, true)
+        ));
+    }
+
+    #[test]
+    fn stale_develop_never_paints_after_navigation() {
+        let req = Request {
+            index: 5,
+            generation: 1,
+        };
+        let fresh = is_fresh_delivery(&req, 6, 2); // the user moved to 6 meanwhile
+        assert!(!fresh);
+        let late = Delivery {
+            index: 5,
+            source: D,
+            full: false,
+            fresh,
+            real: true,
+        };
+        assert!(!should_paint(
+            &late,
+            &Shown {
+                index: 6,
+                source: D,
+                zoomed: false,
+                painted: None,
+                showing_full: false
+            }
+        ));
     }
 
     #[test]
@@ -1218,15 +1365,28 @@ mod full_cache_tests {
     #[test]
     fn minimap_only_ever_shows_a_fit_of_this_shot() {
         for (same, painted) in [(false, false), (false, true), (true, false), (true, true)] {
-            assert_eq!(minimap_paint(true, same, painted), MiniMapPaint::Fit);
+            let u = up(same, painted.then_some(C), false, C);
+            assert_eq!(minimap_paint(true, u), MiniMapPaint::Fit);
         }
         // No fit cached: this shot already up keeps its own (fit or empty)
         // thumbnail; anything else is another shot's, so it is cleared —
         // never replaced by the full-res frame.
-        assert_eq!(minimap_paint(false, true, true), MiniMapPaint::Keep);
-        assert_eq!(minimap_paint(false, true, false), MiniMapPaint::Clear);
-        assert_eq!(minimap_paint(false, false, true), MiniMapPaint::Clear);
-        assert_eq!(minimap_paint(false, false, false), MiniMapPaint::Clear);
+        assert_eq!(
+            minimap_paint(false, up(true, Some(C), true, C)),
+            MiniMapPaint::Keep
+        );
+        assert_eq!(
+            minimap_paint(false, up(true, None, false, C)),
+            MiniMapPaint::Clear
+        );
+        assert_eq!(
+            minimap_paint(false, up(false, Some(C), true, C)),
+            MiniMapPaint::Clear
+        );
+        assert_eq!(
+            minimap_paint(false, up(false, None, false, C)),
+            MiniMapPaint::Clear
+        );
     }
 }
 

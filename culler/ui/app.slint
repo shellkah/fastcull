@@ -66,6 +66,7 @@ export component AppWindow inherits Window {
     in property <string> hud-filename: "";
     in property <bool> hud-has-raw: false;
     in property <bool> hud-showing-raw: false;
+    in property <bool> hud-raw-pending: false;
     in property <bool> hud-raw-only: false;
     in property <string> hud-position: "0/0";
     // Per-tier counts pill ints backing HudTopRight's dots (task-9 amendment 5); the
@@ -235,6 +236,7 @@ export component AppWindow inherits Window {
                     filename: root.hud-filename;
                     has-raw: root.hud-has-raw;
                     showing-raw: root.hud-showing-raw;
+                    raw-pending: root.hud-raw-pending;
                     raw-only: root.hud-raw-only;
                     position: root.hud-position;
                 }
