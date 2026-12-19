@@ -6,8 +6,6 @@
 //! *current* photo and viewport and never written back, so a transient resize
 //! or a smaller photo does not lose the remembered view.
 
-use culler_core::decode::TargetSize;
-
 /// Hard upper bound on zoom (400%); raised to `fit` for tiny photos.
 pub const MAX_SCALE: f32 = 4.0;
 /// Multiplicative step per zoom key press.
@@ -332,15 +330,6 @@ impl ZoomState {
             ..v
         });
         self.active = true;
-    }
-
-    /// Which decode target the loupe needs right now.
-    pub fn target(&self, fit_w: u32, fit_h: u32) -> TargetSize {
-        if self.active {
-            TargetSize::Full // bypasses the fit LRU (cached in `pipeline::FullCache`)
-        } else {
-            TargetSize::Fit(fit_w, fit_h)
-        }
     }
 }
 

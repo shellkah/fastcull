@@ -6,6 +6,7 @@
 
 pub mod apply;
 pub mod decode;
+pub mod develop;
 pub mod fsops;
 pub mod histogram;
 pub mod model;

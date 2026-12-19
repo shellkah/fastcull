@@ -1,97 +1,179 @@
 //! UI glue: pure view-model helpers + Slint model population. Wired by main (Task 11).
 
 use crate::input::{Filter, passes};
-use crate::pipeline::to_slint_image;
+use crate::pipeline::{
+    CacheKey, FIT_BOX, PREFETCH_N, Source, Want, layout_source, prefetch_set, to_slint_image,
+};
 use crate::zoom::{self, ZoomState};
-use culler_core::decode::DecodedImage;
-use culler_core::model::{Decision, Session};
+use culler_core::decode::{DecodedImage, TargetSize};
+use culler_core::model::{Decision, Session, Shot};
 use slint::{ModelRc, VecModel};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-/// What the loupe is actually displaying for a shot.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Showing {
-    Jpeg,
-    Raw,
-}
-
-/// True if the shot's RAW sibling has an embedded-preview extractor (Fuji RAF).
-fn raw_previewable(shot: &culler_core::model::Shot) -> bool {
+/// The RAW's extension, lower-case; `"raw"` when it has none.
+pub fn raw_ext(shot: &Shot) -> String {
     shot.raw
         .as_deref()
         .and_then(|r| r.extension())
         .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-        .is_some_and(culler_core::raw::preview_supported)
+        .unwrap_or("raw")
+        .to_ascii_lowercase()
 }
 
-/// Resolve which source the loupe shows for `shot` under the sticky prefer-RAW
-/// flag: a JPEG-less shot always shows RAW; a JPEG-only shot always JPEG; a pair
-/// shows RAW only when `prefer_raw` AND the RAW is previewable.
-pub fn showing(shot: &culler_core::model::Shot, prefer_raw: bool) -> Showing {
-    if shot.jpeg.is_none() || (prefer_raw && raw_previewable(shot)) {
-        Showing::Raw
-    } else {
-        Showing::Jpeg
+/// True if the shot's RAW sibling is one rawler reads, so `r` can develop it.
+fn raw_supported(shot: &Shot) -> bool {
+    shot.raw.is_some() && culler_core::raw::preview_supported(&raw_ext(shot))
+}
+
+/// What to decode for `shot`, and which of its images that is. `Developed` (the
+/// RAW) when RAW mode is on, the RAW is one rawler reads and its develop hasn't
+/// failed; otherwise `Camera`: the JPEG, else the RAW's embedded preview.
+pub fn request_for(shot: &Shot, show_raw: bool, develop_failed: bool) -> (&Path, Source) {
+    match shot.raw.as_deref() {
+        Some(raw) if show_raw && !develop_failed && raw_supported(shot) => (raw, Source::Developed),
+        _ => (shot.display_path(), Source::Camera),
     }
 }
 
-/// The path the loupe should decode for `shot` under `prefer_raw`.
-pub fn decode_path(shot: &culler_core::model::Shot, prefer_raw: bool) -> &std::path::Path {
-    match showing(shot, prefer_raw) {
-        Showing::Raw => shot.raw.as_deref().unwrap_or_else(|| shot.display_path()),
-        Showing::Jpeg => shot.jpeg.as_deref().unwrap_or_else(|| shot.display_path()),
+/// What `wants` needs to know besides the session. The two `cached` probes are
+/// the decode caches; `failed` the shots whose develop has failed.
+pub struct WantCtx<'a> {
+    pub show_raw: bool,
+    pub zoomed: bool,
+    /// The shot whose full-res frame zoom preloads, while zoomed.
+    pub preload: Option<usize>,
+    pub failed: &'a dyn Fn(usize) -> bool,
+    pub fit_cached: &'a dyn Fn(CacheKey) -> bool,
+    pub full_cached: &'a dyn Fn(CacheKey) -> bool,
+}
+
+/// The decodes `request_current` asks for, in priority order: the current shot
+/// (a develop only when missing, as there is no thumbnail interim for it and
+/// re-developing costs lane time; a camera decode always, its cache entry may be
+/// a 160 px EXIF thumbnail), then zoom's full-res frames, then the prefetch window.
+pub fn wants(session: &Session, ctx: &WantCtx) -> Vec<Want> {
+    let mut out = Vec::new();
+    if session.shots.is_empty() {
+        return out;
+    }
+    let cur = session.current.min(session.shots.len() - 1);
+    let route = |index: usize| {
+        let (path, source) = request_for(&session.shots[index], ctx.show_raw, (ctx.failed)(index));
+        let fallback = (source == Source::Developed).then(|| {
+            request_for(&session.shots[index], false, false)
+                .0
+                .to_path_buf()
+        });
+        (CacheKey { index, source }, path.to_path_buf(), fallback)
+    };
+    let fit = TargetSize::Fit(FIT_BOX.0, FIT_BOX.1);
+    let want =
+        |(key, path, fallback): (CacheKey, PathBuf, Option<PathBuf>), target, thumb_first| Want {
+            key,
+            path,
+            target,
+            thumb_first,
+            fallback,
+        };
+    let (cur_key, cur_path, cur_fallback) = route(cur);
+    if ctx.zoomed {
+        if !(ctx.fit_cached)(cur_key) {
+            out.push(want(
+                (cur_key, cur_path.clone(), cur_fallback.clone()),
+                fit,
+                false,
+            ));
+        }
+        if !(ctx.full_cached)(cur_key) {
+            out.push(want(
+                (cur_key, cur_path, cur_fallback),
+                TargetSize::Full,
+                false,
+            ));
+        }
+        if let Some(p) = ctx.preload {
+            let (key, path, fallback) = route(p);
+            if !(ctx.full_cached)(key) {
+                out.push(want((key, path, fallback), TargetSize::Full, false));
+            }
+        }
+    } else if cur_key.source == Source::Camera || !(ctx.fit_cached)(cur_key) {
+        out.push(want((cur_key, cur_path, cur_fallback), fit, false));
+    }
+    for idx in prefetch_set(cur, PREFETCH_N, session.shots.len()) {
+        let (key, path, fallback) = route(idx);
+        if idx != cur && !(ctx.fit_cached)(key) {
+            out.push(want((key, path, fallback), fit, true));
+        }
+    }
+    out
+}
+
+/// The shots whose develop failed this session (indices, so one folder only), and
+/// which of them the user has been told about. A failed shot routes to `Camera`
+/// from then on, so a broken file is never developed on every navigation.
+#[derive(Default)]
+pub struct DevelopFailures {
+    /// index -> whether the toast has been shown.
+    told: std::collections::HashMap<usize, bool>,
+}
+
+impl DevelopFailures {
+    /// Remember that `index` failed to develop. Idempotent: keeps the told flag.
+    pub fn record(&mut self, index: usize) {
+        self.told.entry(index).or_insert(false);
+    }
+
+    pub fn failed(&self, index: usize) -> bool {
+        self.told.contains_key(&index)
+    }
+
+    /// The "can't develop" toast, the first time it is asked for a failed shot
+    /// while RAW mode is on. With RAW mode off there is nothing to say and the
+    /// toast is kept for later.
+    pub fn take_toast(&mut self, index: usize, shot: &Shot, show_raw: bool) -> Option<String> {
+        let told = self.told.get_mut(&index)?;
+        if *told || !show_raw {
+            return None;
+        }
+        *told = true;
+        Some(format!("can't develop this RAW (.{})", raw_ext(shot)))
     }
 }
 
-/// The outcome of pressing `r` on `shot`, given the prefer-RAW flag BEFORE the press.
+/// The outcome of pressing `r` on `shot`, given the RAW-mode flag BEFORE the press.
 pub struct RawKeyOutcome {
-    /// Whether the caller should flip the sticky prefer-RAW flag.
+    /// Whether the caller should flip the sticky RAW-mode flag.
     pub flip: bool,
     /// The transient toast to show (always non-empty).
     pub toast: String,
 }
 
-/// Decide what pressing `r` does on `shot`. Flips only for a previewable pair;
-/// otherwise it's a no-op with an explanatory toast.
-pub fn on_raw_key(shot: &culler_core::model::Shot, prefer_raw_before: bool) -> RawKeyOutcome {
-    if shot.jpeg.is_none() {
-        RawKeyOutcome {
-            flip: false,
-            toast: "RAW only — no JPEG to switch to".into(),
-        }
-    } else if shot.raw.is_none() {
-        RawKeyOutcome {
-            flip: false,
-            toast: "no RAW for this shot".into(),
-        }
-    } else if !raw_previewable(shot) {
-        let ext = shot
-            .raw
-            .as_deref()
-            .and_then(|r| r.extension())
-            .and_then(|e| e.to_str())
-            .unwrap_or("raw")
-            .to_ascii_lowercase();
-        RawKeyOutcome {
-            flip: false,
-            toast: format!("RAW preview unsupported (.{ext})"),
-        }
-    } else {
-        let showing_raw_after = !prefer_raw_before;
-        let toast = if showing_raw_after {
-            "showing RAW"
-        } else {
+/// Decide what pressing `r` on `shot` does. The mode is global and sticky, so it
+/// flips whenever the shot has a RAW rawler reads; the toast says what the
+/// loupe will show for THIS shot.
+pub fn on_raw_key(shot: &Shot, show_raw_before: bool, develop_failed: bool) -> RawKeyOutcome {
+    let (flip, toast) = if shot.raw.is_none() {
+        (false, "no RAW for this shot".to_string())
+    } else if !raw_supported(shot) {
+        (
+            false,
+            format!("RAW preview unsupported (.{})", raw_ext(shot)),
+        )
+    } else if show_raw_before {
+        let back = if shot.jpeg.is_some() {
             "showing JPEG"
+        } else {
+            "showing camera preview"
         };
-        RawKeyOutcome {
-            flip: true,
-            toast: toast.into(),
-        }
-    }
+        (true, back.to_string())
+    } else if develop_failed {
+        (true, format!("can't develop this RAW (.{})", raw_ext(shot)))
+    } else {
+        (true, "showing RAW".to_string())
+    };
+    RawKeyOutcome { flip, toast }
 }
 
 /// Filmstrip color bucket: 0 rest/grey, 1 keep/green, 2 pick/blue, 3 best/gold, 4 reject/red.
@@ -190,18 +272,6 @@ pub fn set_loupe(app: &crate::AppWindow, img: &DecodedImage) -> slint::Image {
 pub fn clear_loupe(app: &crate::AppWindow) {
     app.set_current_image(slint::Image::default());
     app.set_histogram(ModelRc::default());
-}
-
-/// Full-resolution size of the file the loupe shows for the current shot, once
-/// a decode of that exact path has reported it (`DecodeResult::source_dims`).
-/// Keyed by path, so the RAW preview and the JPEG of a pair never share dims.
-pub fn current_dims(
-    session: &Session,
-    prefer_raw: bool,
-    dims: &HashMap<PathBuf, (u32, u32)>,
-) -> Option<(u32, u32)> {
-    let shot = session.shots.get(session.current)?;
-    dims.get(decode_path(shot, prefer_raw)).copied()
 }
 
 /// The zoomed photo's placement in Slint's logical px (`x/y/w/h`), the
@@ -345,8 +415,10 @@ pub struct HudText {
     pub has_raw: bool,
     /// Whether the current shot has NO JPEG (drives the amber "RAW ONLY" badge).
     pub raw_only: bool,
-    /// Whether the loupe is currently showing the RAW (drives the accent badge).
+    /// Whether the image on screen is the developed RAW (drives the accent badge).
     pub showing_raw: bool,
+    /// Whether the developed RAW is wanted but not on screen yet (drives the dim `RAW…` badge).
+    pub raw_pending: bool,
     /// "{current+1}/{len}", 1-based for display; "0/0" when the session has no shots.
     pub position: String,
     /// EXIF line "1/250s · ƒ2.8 · ISO 400 · 85mm" (DESIGN §4 1b); empty when the
@@ -354,7 +426,16 @@ pub struct HudText {
     pub exif: String,
 }
 
-pub fn hud_text(session: &Session, filter: Filter, show_raw: bool) -> HudText {
+/// `wanted`: the source the current shot is routed to; `painted`: the source
+/// of the image on screen when it is this shot's (`None` otherwise). The HUD
+/// names the image on screen (`layout_source`), not the mode: after `r` it
+/// keeps the old file's name and a pending badge until the new image paints.
+pub fn hud_text(
+    session: &Session,
+    filter: Filter,
+    wanted: Source,
+    painted: Option<Source>,
+) -> HudText {
     let d = session.decision(session.current);
     let tier = match d.tier {
         None => "Rest".to_string(),
@@ -378,13 +459,10 @@ pub fn hud_text(session: &Session, filter: Filter, show_raw: bool) -> HudText {
     }
     .to_string();
     let current_shot = session.shots.get(session.current);
-    let (filename, has_raw, raw_only, showing_raw) = match current_shot {
+    let (filename, has_raw, raw_only, showing_raw, raw_pending) = match current_shot {
         Some(s) => {
-            let showing = showing(s, show_raw);
-            let shown = match showing {
-                Showing::Raw => s.raw.as_deref().unwrap_or_else(|| s.display_path()),
-                Showing::Jpeg => s.jpeg.as_deref().unwrap_or_else(|| s.display_path()),
-            };
+            let hud_source = layout_source(wanted, painted);
+            let (shown, _) = request_for(s, hud_source == Source::Developed, false);
             let filename = shown
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -393,10 +471,11 @@ pub fn hud_text(session: &Session, filter: Filter, show_raw: bool) -> HudText {
                 filename,
                 s.raw.is_some(),
                 s.is_raw_only(),
-                matches!(showing, Showing::Raw),
+                painted == Some(Source::Developed),
+                wanted == Source::Developed && painted != Some(Source::Developed),
             )
         }
-        None => (String::new(), false, false, false),
+        None => (String::new(), false, false, false, false),
     };
     let position = if session.shots.is_empty() {
         "0/0".to_string()
@@ -417,6 +496,7 @@ pub fn hud_text(session: &Session, filter: Filter, show_raw: bool) -> HudText {
         has_raw,
         raw_only,
         showing_raw,
+        raw_pending,
         position,
         exif,
     }
@@ -521,7 +601,7 @@ mod hud_tests {
     #[test]
     fn hud_text_reports_tier_counts_and_progress() {
         let s = mk(&[Some(Tier::Keep), Some(Tier::Reject), None]);
-        let h = hud_text(&s, Filter::All, false);
+        let h = hud_text(&s, Filter::All, Source::Camera, None);
         assert_eq!(h.tier, "Keep"); // current @0
         assert!(h.counts.contains("keep 1"));
         assert!(h.counts.contains("reject 1"));
@@ -536,7 +616,7 @@ mod hud_tests {
     fn hud_text_shows_rest_for_undecided_current() {
         let mut s = mk(&[None, None]);
         s.current = 0;
-        let h = hud_text(&s, Filter::Keep, false);
+        let h = hud_text(&s, Filter::Keep, Source::Camera, None);
         assert_eq!(h.tier, "Rest");
         assert_eq!(h.filter_label, "filter: >=Keep");
     }
@@ -551,7 +631,7 @@ mod hud_tests {
             pending_apply: None,
             undo: Vec::new(),
         };
-        let h = hud_text(&s, Filter::All, false);
+        let h = hud_text(&s, Filter::All, Source::Camera, None);
         assert_eq!(h.position, "0/0");
         assert_eq!(h.tier, "Rest");
     }
@@ -560,7 +640,9 @@ mod hud_tests {
 #[cfg(test)]
 mod raw_source_tests {
     use super::*;
+    use crate::pipeline::test_keys::*;
     use culler_core::model::{CaptureTime, Shot};
+    use std::collections::HashSet;
 
     fn shot(jpeg: Option<&str>, raw: Option<&str>) -> Shot {
         Shot {
@@ -573,88 +655,123 @@ mod raw_source_tests {
         }
     }
 
-    #[test]
-    fn showing_resolves_every_case() {
-        // JPEG-only: always JPEG.
-        assert_eq!(showing(&shot(Some("/s/S.JPG"), None), true), Showing::Jpeg);
-        // RAF-only: always RAW.
-        assert_eq!(showing(&shot(None, Some("/s/S.RAF")), false), Showing::Raw);
-        // RAF pair: follows prefer_raw.
-        assert_eq!(
-            showing(&shot(Some("/s/S.JPG"), Some("/s/S.RAF")), false),
-            Showing::Jpeg
-        );
-        assert_eq!(
-            showing(&shot(Some("/s/S.JPG"), Some("/s/S.RAF")), true),
-            Showing::Raw
-        );
-        // CR3 pair: not previewable, stays JPEG even when prefer_raw.
-        assert_eq!(
-            showing(&shot(Some("/s/S.JPG"), Some("/s/S.CR3")), true),
-            Showing::Jpeg
-        );
+    /// The shots both matrices read.
+    struct Shots {
+        pair: Shot,
+        raf: Shot,
+        orf: Shot,
+        jpg: Shot,
+        odd: Shot,
+    }
+
+    fn shots() -> Shots {
+        Shots {
+            pair: shot(Some("/s/S.JPG"), Some("/s/S.RAF")),
+            raf: shot(None, Some("/s/S.RAF")),
+            orf: shot(None, Some("/s/S.ORF")), // no rawler camera preview: placeholder until r
+            jpg: shot(Some("/s/S.JPG"), None),
+            odd: shot(Some("/s/S.JPG"), Some("/s/S.XYZ")), // a RAW rawler doesn't read
+        }
     }
 
     #[test]
-    fn decode_path_matches_showing() {
-        let pair = shot(Some("/s/S.JPG"), Some("/s/S.RAF"));
-        assert_eq!(decode_path(&pair, false), std::path::Path::new("/s/S.JPG"));
-        assert_eq!(decode_path(&pair, true), std::path::Path::new("/s/S.RAF"));
-        assert_eq!(
-            decode_path(&shot(None, Some("/s/S.RAF")), false),
-            std::path::Path::new("/s/S.RAF")
-        );
+    fn request_for_matrix() {
+        let Shots {
+            pair,
+            raf,
+            orf,
+            jpg,
+            odd,
+        } = shots();
+        let cases = [
+            // (shot, show_raw, develop_failed) -> (path, source)
+            (&pair, false, false, "/s/S.JPG", C),
+            (&pair, true, false, "/s/S.RAF", D),
+            (&pair, true, true, "/s/S.JPG", C),
+            (&raf, false, false, "/s/S.RAF", C),
+            (&raf, true, false, "/s/S.RAF", D),
+            (&raf, true, true, "/s/S.RAF", C),
+            (&orf, false, false, "/s/S.ORF", C),
+            (&orf, true, false, "/s/S.ORF", D),
+            (&jpg, false, false, "/s/S.JPG", C),
+            (&jpg, true, false, "/s/S.JPG", C),
+            (&odd, true, false, "/s/S.JPG", C),
+        ];
+        for (s, raw, failed, path, source) in cases {
+            assert_eq!(
+                request_for(s, raw, failed),
+                (Path::new(path), source),
+                "{s:?} raw={raw} failed={failed}"
+            );
+        }
     }
 
     #[test]
-    fn on_raw_key_covers_four_cases() {
-        // Previewable pair: flip; toast names the post-flip state.
-        let o = on_raw_key(&shot(Some("/s/S.JPG"), Some("/s/S.RAF")), false);
-        assert!(o.flip);
-        assert_eq!(o.toast, "showing RAW");
-        let o2 = on_raw_key(&shot(Some("/s/S.JPG"), Some("/s/S.RAF")), true);
-        assert!(o2.flip);
-        assert_eq!(o2.toast, "showing JPEG");
-        // Non-previewable RAW in a pair: no flip, names the extension.
-        let o3 = on_raw_key(&shot(Some("/s/S.JPG"), Some("/s/S.CR3")), false);
-        assert!(!o3.flip);
-        assert_eq!(o3.toast, "RAW preview unsupported (.cr3)");
-        // JPEG-only: no flip.
-        let o4 = on_raw_key(&shot(Some("/s/S.JPG"), None), false);
-        assert!(!o4.flip);
-        assert_eq!(o4.toast, "no RAW for this shot");
-        // RAW-only: no flip.
-        let o5 = on_raw_key(&shot(None, Some("/s/S.RAF")), false);
-        assert!(!o5.flip);
-        assert_eq!(o5.toast, "RAW only — no JPEG to switch to");
+    fn on_raw_key_matrix() {
+        let Shots {
+            pair,
+            raf,
+            jpg,
+            odd,
+            ..
+        } = shots();
+        let nef = shot(Some("/s/S.JPG"), Some("/s/S.NEF"));
+        // (shot, show_raw_before, develop_failed) -> (flip, toast)
+        let cases = [
+            (&pair, false, false, true, "showing RAW"),
+            (&pair, true, false, true, "showing JPEG"),
+            (&raf, false, false, true, "showing RAW"),
+            (&raf, true, false, true, "showing camera preview"),
+            (&jpg, false, false, false, "no RAW for this shot"),
+            (&jpg, true, false, false, "no RAW for this shot"),
+            (&odd, false, false, false, "RAW preview unsupported (.xyz)"),
+            (&nef, false, true, true, "can't develop this RAW (.nef)"),
+            (&raf, false, true, true, "can't develop this RAW (.raf)"),
+            (&nef, true, true, true, "showing JPEG"),
+            (&raf, true, true, true, "showing camera preview"),
+        ];
+        for (s, before, failed, flip, toast) in cases {
+            let o = on_raw_key(s, before, failed);
+            assert_eq!(
+                (o.flip, o.toast.as_str()),
+                (flip, toast),
+                "{s:?} before={before} failed={failed}"
+            );
+        }
     }
 
-    fn one_shot_session(s: Shot) -> Session {
+    fn session_of(shots: Vec<Shot>, current: usize) -> Session {
         Session {
             source_dir: "/s".into(),
-            shots: vec![s],
+            shots,
             decisions: std::collections::HashMap::new(),
-            current: 0,
+            current,
             pending_apply: None,
             undo: Vec::new(),
         }
     }
 
+    fn one_shot_session(s: Shot) -> Session {
+        session_of(vec![s], 0)
+    }
+
     #[test]
     fn hud_text_reports_raw_state_and_shown_filename() {
-        // RAF-only: raw_only + showing_raw, filename is the .RAF.
-        let h = hud_text(
-            &one_shot_session(shot(None, Some("/s/DSCF1.RAF"))),
-            Filter::All,
-            false,
-        );
+        // RAF-only, RAW mode off: the camera preview, filename still the .RAF.
+        let raf = || one_shot_session(shot(None, Some("/s/DSCF1.RAF")));
+        let h = hud_text(&raf(), Filter::All, C, Some(C));
+        assert!(h.has_raw && h.raw_only && !h.showing_raw);
+        assert_eq!(h.filename, "DSCF1.RAF");
+        // RAF-only, RAW mode on: developed.
+        let h = hud_text(&raf(), Filter::All, D, Some(D));
         assert!(h.has_raw && h.raw_only && h.showing_raw);
         assert_eq!(h.filename, "DSCF1.RAF");
         // Pair, prefer JPEG: showing JPEG, filename the .JPG.
         let hp = hud_text(
             &one_shot_session(shot(Some("/s/DSCF2.JPG"), Some("/s/DSCF2.RAF"))),
             Filter::All,
-            false,
+            C,
+            Some(C),
         );
         assert!(hp.has_raw && !hp.raw_only && !hp.showing_raw);
         assert_eq!(hp.filename, "DSCF2.JPG");
@@ -662,23 +779,279 @@ mod raw_source_tests {
         let hr = hud_text(
             &one_shot_session(shot(Some("/s/DSCF2.JPG"), Some("/s/DSCF2.RAF"))),
             Filter::All,
-            true,
+            D,
+            Some(D),
         );
         assert!(hr.showing_raw);
         assert_eq!(hr.filename, "DSCF2.RAF");
     }
 
     #[test]
-    fn current_dims_follow_the_displayed_path() {
-        let s = one_shot_session(shot(Some("/s/S.JPG"), Some("/s/S.RAF")));
-        let mut dims = std::collections::HashMap::new();
-        assert_eq!(current_dims(&s, false, &dims), None);
-        dims.insert(std::path::PathBuf::from("/s/S.JPG"), (6000, 4000));
-        assert_eq!(current_dims(&s, false, &dims), Some((6000, 4000)));
-        // The RAW preview is a different file: unknown until it decodes.
-        assert_eq!(current_dims(&s, true, &dims), None);
-        dims.insert(std::path::PathBuf::from("/s/S.RAF"), (1920, 1280));
-        assert_eq!(current_dims(&s, true, &dims), Some((1920, 1280)));
+    fn hud_pending_then_accent() {
+        let s = one_shot_session(shot(Some("/s/DSCF2.JPG"), Some("/s/DSCF2.RAF")));
+        let h = hud_text(&s, Filter::All, D, Some(C)); // r pressed, develop on its way
+        assert!(h.raw_pending && !h.showing_raw);
+        assert_eq!(h.filename, "DSCF2.JPG");
+        let h = hud_text(&s, Filter::All, D, Some(D)); // the develop painted
+        assert!(!h.raw_pending && h.showing_raw);
+        assert_eq!(h.filename, "DSCF2.RAF");
+        // RAW-only: the amber flag stays in every state.
+        let r = one_shot_session(shot(None, Some("/s/IMG_1.CR3")));
+        let h = hud_text(&r, Filter::All, D, Some(C));
+        assert!(h.raw_only && h.raw_pending && !h.showing_raw);
+        assert!(hud_text(&r, Filter::All, D, Some(D)).showing_raw);
+        assert!(!hud_text(&r, Filter::All, C, Some(C)).raw_pending);
+    }
+
+    #[test]
+    fn filename_follows_painted_source() {
+        let s = one_shot_session(shot(Some("/s/DSCF2.JPG"), Some("/s/DSCF2.RAF")));
+        // r back to the JPEG: the develop stays up until the JPEG paints.
+        let h = hud_text(&s, Filter::All, C, Some(D));
+        assert_eq!(h.filename, "DSCF2.RAF");
+        assert!(h.showing_raw && !h.raw_pending);
+        // Nothing of this shot up yet (just landed): name the file on its way.
+        assert_eq!(hud_text(&s, Filter::All, D, None).filename, "DSCF2.RAF");
+        assert!(hud_text(&s, Filter::All, D, None).raw_pending);
+        assert_eq!(hud_text(&s, Filter::All, C, None).filename, "DSCF2.JPG");
+    }
+
+    const F: TargetSize = TargetSize::Fit(1600, 1000);
+    const FULL: TargetSize = TargetSize::Full;
+
+    /// The expected `Want` for shot `index` at `source`, decoding `path`.
+    fn want(
+        index: usize,
+        source: Source,
+        path: &str,
+        target: TargetSize,
+        thumb_first: bool,
+    ) -> Want {
+        Want {
+            key: k(index, source),
+            path: path.into(),
+            target,
+            thumb_first,
+            fallback: None,
+        }
+    }
+
+    /// A `Developed` want: `want` plus the camera image it falls back to.
+    fn want_d(
+        index: usize,
+        path: &str,
+        fallback: &str,
+        target: TargetSize,
+        thumb_first: bool,
+    ) -> Want {
+        Want {
+            fallback: Some(fallback.into()),
+            ..want(index, D, path, target, thumb_first)
+        }
+    }
+
+    /// `wants` over `session` with nothing failed and `fit` / `full` cached.
+    fn run(
+        session: &Session,
+        show_raw: bool,
+        zoomed: bool,
+        preload: Option<usize>,
+        fit: &[CacheKey],
+        full: &[CacheKey],
+    ) -> Vec<Want> {
+        let fit: HashSet<_> = fit.iter().copied().collect();
+        let full: HashSet<_> = full.iter().copied().collect();
+        wants(
+            session,
+            &WantCtx {
+                show_raw,
+                zoomed,
+                preload,
+                failed: &|_| false,
+                fit_cached: &|key| fit.contains(&key),
+                full_cached: &|key| full.contains(&key),
+            },
+        )
+    }
+
+    fn pairs(n: usize) -> Session {
+        session_of(
+            (0..n)
+                .map(|i| shot(Some(&format!("/s/{i}.JPG")), Some(&format!("/s/{i}.RAF"))))
+                .collect(),
+            0,
+        )
+    }
+
+    #[test]
+    fn fallback_toast_once_per_shot() {
+        let nef = shot(Some("/s/S.JPG"), Some("/s/S.NEF"));
+        let mut f = DevelopFailures::default();
+        assert_eq!(f.take_toast(2, &nef, true), None); // not failed
+        f.record(2);
+        assert!(f.failed(2) && !f.failed(3));
+        assert_eq!(
+            f.take_toast(2, &nef, true).as_deref(),
+            Some("can't develop this RAW (.nef)")
+        );
+        assert_eq!(f.take_toast(2, &nef, true), None); // once per shot
+        f.record(2);
+        assert_eq!(f.take_toast(2, &nef, true), None); // re-recording doesn't re-arm it
+        f.record(4);
+        assert_eq!(f.take_toast(4, &nef, false), None); // RAW mode off: nothing to say, not used up
+        assert!(f.take_toast(4, &nef, true).is_some());
+    }
+
+    #[test]
+    fn failed_shot_routes_to_camera_and_develops_carry_a_fallback() {
+        let s = session_of(
+            vec![
+                shot(Some("/s/0.JPG"), Some("/s/0.RAF")),
+                shot(None, Some("/s/1.RAF")),
+                shot(Some("/s/2.JPG"), Some("/s/2.RAF")),
+            ],
+            0,
+        );
+        let got = wants(
+            &s,
+            &WantCtx {
+                show_raw: true,
+                zoomed: false,
+                preload: None,
+                failed: &|i| i == 2,
+                fit_cached: &|_| false,
+                full_cached: &|_| false,
+            },
+        );
+        let fb = |w: &Want| (w.key, w.path.clone(), w.fallback.clone());
+        let by = |i: usize| got.iter().find(|w| w.key.index == i).map(fb);
+        assert_eq!(
+            by(0),
+            Some((k(0, D), "/s/0.RAF".into(), Some("/s/0.JPG".into())))
+        );
+        assert_eq!(
+            by(1),
+            Some((k(1, D), "/s/1.RAF".into(), Some("/s/1.RAF".into())))
+        );
+        assert_eq!(by(2), Some((k(2, C), "/s/2.JPG".into(), None)));
+    }
+
+    #[test]
+    fn jpeg_mode_requests_are_unchanged() {
+        let mut s = pairs(4);
+        s.current = 1;
+        // Unzoomed, nothing cached.
+        assert_eq!(
+            run(&s, false, false, None, &[], &[]),
+            vec![
+                want(1, C, "/s/1.JPG", F, false),
+                want(2, C, "/s/2.JPG", F, true),
+                want(0, C, "/s/0.JPG", F, true),
+                want(3, C, "/s/3.JPG", F, true),
+            ]
+        );
+        // The current shot is re-requested even when cached: its LRU entry may
+        // be a 160 px EXIF thumbnail.
+        assert_eq!(
+            run(&s, false, false, None, &[k(1, C), k(2, C)], &[]),
+            vec![
+                want(1, C, "/s/1.JPG", F, false),
+                want(0, C, "/s/0.JPG", F, true),
+                want(3, C, "/s/3.JPG", F, true),
+            ]
+        );
+        // Zoomed with the next shot preloading.
+        assert_eq!(
+            run(&s, false, true, Some(2), &[], &[]),
+            vec![
+                want(1, C, "/s/1.JPG", F, false),
+                want(1, C, "/s/1.JPG", FULL, false),
+                want(2, C, "/s/2.JPG", FULL, false),
+                want(2, C, "/s/2.JPG", F, true),
+                want(0, C, "/s/0.JPG", F, true),
+                want(3, C, "/s/3.JPG", F, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn prefetch_uses_request_for() {
+        // [pair0, jpg1, raf2, pair3, pair4]
+        let raf_only = |i: usize| shot(None, Some(&format!("/s/{i}.RAF")));
+        let pair = |i: usize| shot(Some(&format!("/s/{i}.JPG")), Some(&format!("/s/{i}.RAF")));
+        let s = session_of(
+            vec![
+                pair(0),
+                shot(Some("/s/1.JPG"), None),
+                raf_only(2),
+                pair(3),
+                pair(4),
+            ],
+            0,
+        );
+        let all_raw = vec![
+            want_d(0, "/s/0.RAF", "/s/0.JPG", F, false),
+            want(1, C, "/s/1.JPG", F, true),
+            want_d(2, "/s/2.RAF", "/s/2.RAF", F, true),
+            want_d(3, "/s/3.RAF", "/s/3.JPG", F, true),
+            want_d(4, "/s/4.RAF", "/s/4.JPG", F, true),
+        ];
+        assert_eq!(run(&s, true, false, None, &[], &[]), all_raw);
+        // A camera fit never satisfies a develop.
+        assert_eq!(run(&s, true, false, None, &[k(3, C)], &[]), all_raw);
+        // A cached develop does.
+        let got = run(&s, true, false, None, &[k(3, D)], &[]);
+        assert!(got.iter().all(|w| w.key.index != 3));
+        assert_eq!(got.len(), 4);
+    }
+
+    #[test]
+    fn developed_current_is_requested_only_when_missing() {
+        let s = pairs(2);
+        let got = run(&s, true, false, None, &[k(0, D)], &[]);
+        assert!(got.iter().all(|w| w.key.index != 0), "{got:?}");
+    }
+
+    #[test]
+    fn zoomed_raw_mode_develops_current_and_preload_at_full() {
+        let mut s = pairs(3);
+        s.shots[2] = shot(Some("/s/2.JPG"), None);
+        assert_eq!(
+            run(&s, true, true, Some(1), &[], &[]),
+            vec![
+                want_d(0, "/s/0.RAF", "/s/0.JPG", F, false),
+                want_d(0, "/s/0.RAF", "/s/0.JPG", FULL, false),
+                want_d(1, "/s/1.RAF", "/s/1.JPG", FULL, false),
+                want_d(1, "/s/1.RAF", "/s/1.JPG", F, true),
+                want(2, C, "/s/2.JPG", F, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_mode_off_never_requests_developed() {
+        let Shots {
+            pair,
+            raf,
+            jpg,
+            orf,
+            ..
+        } = shots();
+        let nef = shot(Some("/s/S.JPG"), Some("/s/S.NEF"));
+        let s = session_of(vec![pair, raf, jpg, orf, nef], 0);
+        for current in 0..5 {
+            for zoomed in [false, true] {
+                for preload in [None, Some((current + 1) % 5)] {
+                    let mut s = s.clone();
+                    s.current = current;
+                    let got = run(&s, false, zoomed, preload, &[], &[]);
+                    assert!(
+                        got.iter().all(|w| w.key.source == C),
+                        "current={current} zoomed={zoomed} preload={preload:?}: {got:?}"
+                    );
+                }
+            }
+        }
     }
 }
 

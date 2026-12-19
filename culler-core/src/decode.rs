@@ -13,7 +13,7 @@ use std::path::Path;
 /// would crash the Phase 6 GUI worker thread. 300 MP is comfortably above any
 /// real camera sensor (current high-end sensors top out well under 200 MP)
 /// and far below allocation-abort territory (300M * 4 bytes = 1.2 GB).
-const MAX_DECODE_PIXELS: usize = 300_000_000;
+pub(crate) const MAX_DECODE_PIXELS: usize = 300_000_000;
 
 /// Target decode size. `Scaled(n)` = 1/n via turbojpeg native scaled decode (n in {1,2,4,8}).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,7 +41,12 @@ pub enum DecodeError {
 /// Reorient a straight-RGBA8 buffer per an EXIF Orientation code (1..=8).
 /// Pure: no I/O, no external deps. Codes 5/6/7/8 (90/270 rotations + diagonal
 /// flips) swap width and height. Unknown/absent orientation (0 or >8) = identity.
-fn apply_orientation(rgba: Vec<u8>, w: u32, h: u32, orientation: u16) -> (Vec<u8>, u32, u32) {
+pub(crate) fn apply_orientation(
+    rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    orientation: u16,
+) -> (Vec<u8>, u32, u32) {
     if orientation <= 1 || orientation > 8 {
         return (rgba, w, h);
     }
@@ -87,7 +92,7 @@ fn scaled_dim(dim: usize, denom: u8) -> usize {
 /// SUPPLIED output dimensions, and `Decompressor::decompress` passes our
 /// `Image` dims straight through — so allocating the buffer at the TJSCALED
 /// 1/denom dimensions selects exactly the native 1/denom DCT-scaled decode.
-fn decompress_scaled(jpeg: &[u8], denom: u8) -> Result<DecodedImage, DecodeError> {
+pub(crate) fn decompress_scaled(jpeg: &[u8], denom: u8) -> Result<DecodedImage, DecodeError> {
     debug_assert!(
         matches!(denom, 1 | 2 | 4 | 8),
         "decompress_scaled denom must be one of {{1,2,4,8}} (0 would panic scaled_dim's div_ceil; \
@@ -133,7 +138,11 @@ fn decompress_scaled(jpeg: &[u8], denom: u8) -> Result<DecodedImage, DecodeError
 }
 
 /// Aspect-preserving SIMD downscale of a straight-RGBA8 buffer. No-op if already the target size.
-fn resize_rgba(src: DecodedImage, tw: u32, th: u32) -> Result<DecodedImage, DecodeError> {
+pub(crate) fn resize_rgba(
+    src: DecodedImage,
+    tw: u32,
+    th: u32,
+) -> Result<DecodedImage, DecodeError> {
     use fast_image_resize::images::Image;
     use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
@@ -156,6 +165,19 @@ fn resize_rgba(src: DecodedImage, tw: u32, th: u32) -> Result<DecodedImage, Deco
         h: th,
         rgba: dst_img.into_vec(),
     })
+}
+
+/// The one fit rule behind every display path (JPEG, camera preview, develop):
+/// `src` scaled to fit the box, aspect preserved, rounded, never upscaled, at
+/// least 1x1. The box is in the stored orientation: callers swap it themselves
+/// for 90/270 rotations.
+pub(crate) fn fit_dims((sw, sh): (u32, u32), (bw, bh): (u32, u32)) -> (u32, u32) {
+    let (sw, sh) = (sw as f64, sh as f64);
+    let scale = (bw as f64 / sw).min(bh as f64 / sh).min(1.0);
+    (
+        ((sw * scale).round() as u32).max(1),
+        ((sh * scale).round() as u32).max(1),
+    )
 }
 
 /// Largest denom in {8,4,2,1} whose 1/denom scaled dims still cover the
@@ -196,10 +218,7 @@ fn decode_fit(
     let denom = fit_denom(header.width, header.height, bw, bh);
 
     let decoded = decompress_scaled(data, denom)?;
-    let (sw, sh) = (decoded.w as f64, decoded.h as f64);
-    let scale = (bw as f64 / sw).min(bh as f64 / sh).min(1.0); // never upscale
-    let tw = ((sw * scale).round() as u32).max(1);
-    let th = ((sh * scale).round() as u32).max(1);
+    let (tw, th) = fit_dims((decoded.w, decoded.h), (bw as u32, bh as u32));
     resize_rgba(decoded, tw, th)
 }
 
@@ -234,7 +253,8 @@ fn read_orientation(data: &[u8]) -> u16 {
 }
 
 /// Decode `path` at/around `target`, apply EXIF orientation, return straight RGBA8.
-/// Accepts a JPEG or a previewable RAW (Fuji RAF today, via its embedded JPEG preview).
+/// Accepts a JPEG, a Fuji RAF (its embedded JPEG, zero-copy) or any other rawler RAW
+/// (its camera preview, via rawler).
 /// Errors: unreadable file -> `Io`; bytes that are neither a JPEG nor a previewable
 /// RAW -> `Unsupported`; corrupt/undecodable JPEG -> `Decode(msg)`. Never panics on bad input.
 pub fn decode(path: &Path, target: TargetSize) -> Result<DecodedImage, DecodeError> {
@@ -254,18 +274,24 @@ fn header_dims(jpeg: &[u8]) -> Result<(u32, u32), DecodeError> {
 /// Like [`decode`], but also returns the photo's full-resolution size AFTER EXIF
 /// orientation, i.e. what a `TargetSize::Full` decode would yield — even when
 /// `target` is a fit/scaled decode. Zoom geometry and the zoom-% label need it
-/// while only the fit-size decode is on screen. Read from the JPEG header only.
+/// while only the fit-size decode is on screen. For a JPEG or RAF the size comes from
+/// the JPEG header; other RAWs report the oriented preview size.
 pub fn decode_with_source_dims(
     path: &Path,
     target: TargetSize,
 ) -> Result<(DecodedImage, (u32, u32)), DecodeError> {
     let data = std::fs::read(path).map_err(DecodeError::Io)?;
-    // The JPEG bytes to decode: the file itself if it's a JPEG, else a RAW's
-    // embedded JPEG preview (Fuji RAF today). Neither branch copies.
+    // The JPEG bytes to decode: the file itself if it's a JPEG, else a RAF's
+    // embedded JPEG preview; other rawler RAWs take the branch below. The JPEG
+    // and RAF branches don't copy.
     let jpeg: &[u8] = if is_jpeg(&data) {
         &data
     } else if let Some(slice) = crate::raw::embedded_jpeg(&data) {
         slice
+    } else if is_non_raf_raw(path) {
+        // Every other rawler format: its embedded camera preview, via rawler.
+        let (img, orientation) = crate::develop::camera_preview_rgba(data)?;
+        return fit_and_orient(img, target, orientation);
     } else {
         return Err(DecodeError::Unsupported);
     };
@@ -289,6 +315,43 @@ pub fn decode_with_source_dims(
     Ok((DecodedImage { w, h, rgba }, source_dims))
 }
 
+/// Fit/orient a rawler camera preview (stored orientation, straight RGBA8):
+/// `Fit` resizes into the display box (swapped for 90/270 rotations; never
+/// upscales), then the EXIF orientation applies. The second value is the oriented
+/// full preview size, what `Full` returns. `Scaled` is JPEG-only: `Unsupported`.
+fn fit_and_orient(
+    img: DecodedImage,
+    target: TargetSize,
+    orientation: u16,
+) -> Result<(DecodedImage, (u32, u32)), DecodeError> {
+    let rotates = matches!(orientation, 5..=8);
+    let source_dims = if rotates {
+        (img.h, img.w)
+    } else {
+        (img.w, img.h)
+    };
+    let img = match target {
+        TargetSize::Full => img,
+        TargetSize::Scaled(_) => return Err(DecodeError::Unsupported),
+        TargetSize::Fit(fw, fh) => {
+            let (bw, bh) = if rotates { (fh, fw) } else { (fw, fh) };
+            let (tw, th) = fit_dims((img.w, img.h), (bw, bh));
+            resize_rgba(img, tw, th)?
+        }
+    };
+    let (rgba, w, h) = apply_orientation(img.rgba, img.w, img.h, orientation);
+    Ok((DecodedImage { w, h, rgba }, source_dims))
+}
+
+/// True for a previewable RAW that is not a Fuji RAF (RAF keeps its zero-copy
+/// embedded-JPEG path).
+fn is_non_raf_raw(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|e| e != "raf" && crate::raw::preview_supported(&e))
+}
+
 /// True if `data` starts with the JPEG SOI + marker magic (FF D8 FF).
 fn is_jpeg(data: &[u8]) -> bool {
     data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
@@ -299,12 +362,16 @@ fn is_jpeg(data: &[u8]) -> bool {
 /// live inside the embedded JPEG (kamadak-exif can't parse the RAF container),
 /// so extract that first. Returns `None` if absent, unreadable, or undecodable.
 pub fn embedded_thumbnail(path: &Path) -> Option<DecodedImage> {
-    let is_raw_preview = path
+    // Only RAF carries a JPEG with a thumbnail we can reach without rawler; other
+    // RAWs return `None` (without reading the file): the full decode fills the tile.
+    let ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-        .is_some_and(crate::raw::preview_supported);
+        .map(|e| e.to_ascii_lowercase());
+    if is_non_raf_raw(path) {
+        return None;
+    }
+    let is_raw_preview = ext.as_deref().is_some_and(crate::raw::preview_supported);
 
     if is_raw_preview {
         // RAF: read the file, pull the embedded JPEG, read its EXIF from memory.
@@ -1163,5 +1230,113 @@ mod tests {
         if let Err(DecodeError::Decode(msg)) = result {
             assert!(msg.contains("decode limit"), "guard should fire: {msg}");
         }
+    }
+
+    // ---- camera previews of non-RAF RAWs ----
+
+    fn sample_raws(skip_raf: bool) -> Vec<std::path::PathBuf> {
+        let Some(dir) = std::env::var_os("FASTCULL_RAW_SAMPLES") else {
+            eprintln!("FASTCULL_RAW_SAMPLES is unset: no samples");
+            return Vec::new();
+        };
+        let mut v: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                let e = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                crate::raw::preview_supported(&e) && !(skip_raf && e == "raf")
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    #[ignore = "needs FASTCULL_RAW_SAMPLES=<dir of CR3/NEF/ARW>"]
+    fn decode_preview_for_each_sample_format() {
+        for p in sample_raws(true) {
+            let t = std::time::Instant::now();
+            let (fit, dims) = decode_with_source_dims(&p, TargetSize::Fit(1600, 1000))
+                .unwrap_or_else(|e| panic!("{p:?}: {e:?}"));
+            let fit_ms = t.elapsed().as_millis();
+            let t = std::time::Instant::now();
+            let full = decode(&p, TargetSize::Full).unwrap();
+            let full_ms = t.elapsed().as_millis();
+            eprintln!(
+                "{p:?}: fit {}x{} in {fit_ms} ms, full {}x{} in {full_ms} ms, source dims {dims:?}",
+                fit.w, fit.h, full.w, full.h
+            );
+            assert_eq!(dims, (full.w, full.h), "{p:?}");
+            assert!(fit.w <= 1600 && fit.h <= 1000, "{p:?}");
+            let (a, b) = (fit.w as f64 / fit.h as f64, full.w as f64 / full.h as f64);
+            assert!((a - b).abs() < 0.01, "{p:?}: aspect {a} vs {b}");
+        }
+    }
+
+    fn synthetic_dng() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/synthetic_bayer.dng")
+    }
+
+    #[test]
+    fn decode_reads_a_dng_camera_preview_through_rawler() {
+        // The fixture's preview: the 224x148 crop at half size (112x74), stored
+        // unrotated, EXIF orientation 6, one stop brighter than the raw.
+        let path = synthetic_dng();
+        for target in [TargetSize::Fit(1600, 1000), TargetSize::Full] {
+            let (img, dims) = decode_with_source_dims(&path, target).expect("DNG preview");
+            // Portrait, never upscaled: Fit and Full are the oriented preview.
+            assert_eq!((img.w, img.h), (74, 112), "{target:?}");
+            assert_eq!(dims, (74, 112), "{target:?}");
+            assert_eq!(img.rgba.len(), 74 * 112 * 4);
+            // Rotated 90 degrees clockwise: the crop's bottom-right red quadrant
+            // is now bottom-left, its top-left grey now top-right.
+            let px = |x: usize, y: usize| {
+                let i = (y * 74 + x) * 4;
+                [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2]]
+            };
+            let red = px(74 / 4, 112 * 3 / 4);
+            assert!(red[0] > red[1].saturating_add(60), "red {red:?}");
+            let grey = px(74 * 3 / 4, 112 / 4);
+            assert!(
+                grey[0].abs_diff(grey[2]) <= 8 && grey[1] < 200,
+                "grey {grey:?}"
+            );
+        }
+        let (fit, _) = decode_with_source_dims(&path, TargetSize::Fit(37, 56)).unwrap();
+        assert_eq!((fit.w, fit.h), (37, 56));
+        assert!(matches!(
+            decode(&path, TargetSize::Scaled(2)),
+            Err(DecodeError::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn embedded_thumbnail_is_none_for_a_non_raf_raw() {
+        assert!(embedded_thumbnail(&synthetic_dng()).is_none());
+    }
+
+    #[test]
+    fn rawler_preview_fit_swaps_the_box_for_rotated_orientations() {
+        // A 400x200 stored preview, orientation 6 (rotate 90): the displayed
+        // image is 200x400, so a 100x300 box fits it at 100x200.
+        let img = DecodedImage {
+            w: 400,
+            h: 200,
+            rgba: vec![255; 400 * 200 * 4],
+        };
+        let (out, dims) = fit_and_orient(img, TargetSize::Fit(100, 300), 6).unwrap();
+        assert_eq!(dims, (200, 400));
+        assert_eq!((out.w, out.h), (100, 200));
+        let img = DecodedImage {
+            w: 400,
+            h: 200,
+            rgba: vec![255; 400 * 200 * 4],
+        };
+        let (out, dims) = fit_and_orient(img, TargetSize::Full, 1).unwrap();
+        assert_eq!((dims, (out.w, out.h)), ((400, 200), (400, 200)));
     }
 }

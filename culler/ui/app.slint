@@ -66,6 +66,7 @@ export component AppWindow inherits Window {
     in property <string> hud-filename: "";
     in property <bool> hud-has-raw: false;
     in property <bool> hud-showing-raw: false;
+    in property <bool> hud-raw-pending: false;
     in property <bool> hud-raw-only: false;
     in property <string> hud-position: "0/0";
     // Per-tier counts pill ints backing HudTopRight's dots (task-9 amendment 5); the
@@ -112,6 +113,11 @@ export component AppWindow inherits Window {
     // prefetched neighbor's FIT-target result lands, so the filmstrip repaints
     // without waiting for the next user event (spec §12 "tiles refine lazily").
     callback thumbs-updated();
+
+    // Raised by the same hop when the CURRENT shot's RAW would not develop: the
+    // handler re-routes the shot to its camera image, now cached, and refreshes
+    // the HUD badge. Never raised for a neighbour.
+    callback develop-failed();
 
     // Apply dialog (Task 12): §6 workflow — gather/preview/confirm/apply/resume,
     // wired in `applyflow::wire_apply_dialog` (DESIGN.md §4 screens 2b/2c/2d).
@@ -235,6 +241,7 @@ export component AppWindow inherits Window {
                     filename: root.hud-filename;
                     has-raw: root.hud-has-raw;
                     showing-raw: root.hud-showing-raw;
+                    raw-pending: root.hud-raw-pending;
                     raw-only: root.hud-raw-only;
                     position: root.hud-position;
                 }

@@ -1,3 +1,10 @@
 [workspace]
 resolver = "3"
 members = ["culler-core", "culler"]
+
+# rawler's X-Trans Markesteijn demosaic indexes its CFA with deliberately wrapping
+# `usize` arithmetic (`(row + -1) as usize` then `+ 48`), correct only without
+# overflow checks: dev and test builds would panic on every X-Trans full develop.
+# Release builds have no overflow checks; this makes dev match for rawler alone.
+[profile.dev.package.rawler]
+overflow-checks = false
