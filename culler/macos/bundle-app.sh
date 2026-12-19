@@ -44,6 +44,10 @@ for arch in x86_64 arm64; do
   fi
 done
 
+# Licence notices live in Resources, so they must be in place before signing
+# (the signature seals Resources).
+install -m 0644 "$HERE/../../LICENSE" "$HERE/../../THIRD_PARTY_LICENSES.md" "$APP/Contents/Resources/"
+
 # Ad-hoc sign: nested dylib first, then the whole bundle (order is required).
 codesign --force -s - "$APP/Contents/Frameworks/$base"
 codesign --force -s - "$APP"

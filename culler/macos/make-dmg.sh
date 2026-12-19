@@ -11,6 +11,7 @@ staging="$(mktemp -d)"
 trap 'rm -rf "$staging"' EXIT
 cp -R "$APP" "$staging/"
 ln -s /Applications "$staging/Applications"
+cp "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../THIRD_PARTY_LICENSES.md" "$staging/"
 
 rm -f "$DMG"
 hdiutil create -volname "$VOLNAME" -srcfolder "$staging" -ov -format UDZO "$DMG"

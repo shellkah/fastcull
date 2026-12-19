@@ -47,7 +47,7 @@ jobs:
           mkdir "$STAGE"
           cp target/release/fastcull "$STAGE/"
           strip "$STAGE/fastcull"
-          cp README.md LICENSE "$STAGE/"
+          cp README.md LICENSE THIRD_PARTY_LICENSES.md "$STAGE/"
           # Desktop-launcher installer + its inputs (see culler/linux/install.sh).
           cp culler/linux/install.sh culler/linux/uninstall.sh \
              culler/linux/fastcull.desktop.in "$STAGE/"
@@ -172,6 +172,10 @@ jobs:
             ```sh
             xattr -dr com.apple.quarantine /Applications/FastCull.app
             ```
+
+            FastCull is MIT-licensed. It includes rawler (LGPL-2.1) and other
+            open-source crates; their licences and rawler's source pointer are in
+            `THIRD_PARTY_LICENSES.md`, in the archive and in the `.dmg`.
 
             ### Verify a download
             ```sh
