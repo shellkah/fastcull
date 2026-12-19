@@ -60,39 +60,86 @@ pub fn wants(session: &Session, ctx: &WantCtx) -> Vec<Want> {
     let cur = session.current.min(session.shots.len() - 1);
     let route = |index: usize| {
         let (path, source) = request_for(&session.shots[index], ctx.show_raw, (ctx.failed)(index));
-        (CacheKey { index, source }, path.to_path_buf())
+        let fallback = (source == Source::Developed).then(|| {
+            request_for(&session.shots[index], false, false)
+                .0
+                .to_path_buf()
+        });
+        (CacheKey { index, source }, path.to_path_buf(), fallback)
     };
     let fit = TargetSize::Fit(FIT_BOX.0, FIT_BOX.1);
-    let want = |(key, path): (CacheKey, PathBuf), target, thumb_first| Want {
-        key,
-        path,
-        target,
-        thumb_first,
-    };
-    let (cur_key, cur_path) = route(cur);
+    let want =
+        |(key, path, fallback): (CacheKey, PathBuf, Option<PathBuf>), target, thumb_first| Want {
+            key,
+            path,
+            target,
+            thumb_first,
+            fallback,
+        };
+    let (cur_key, cur_path, cur_fallback) = route(cur);
     if ctx.zoomed {
         if !(ctx.fit_cached)(cur_key) {
-            out.push(want((cur_key, cur_path.clone()), fit, false));
+            out.push(want(
+                (cur_key, cur_path.clone(), cur_fallback.clone()),
+                fit,
+                false,
+            ));
         }
         if !(ctx.full_cached)(cur_key) {
-            out.push(want((cur_key, cur_path), TargetSize::Full, false));
+            out.push(want(
+                (cur_key, cur_path, cur_fallback),
+                TargetSize::Full,
+                false,
+            ));
         }
         if let Some(p) = ctx.preload {
-            let (key, path) = route(p);
+            let (key, path, fallback) = route(p);
             if !(ctx.full_cached)(key) {
-                out.push(want((key, path), TargetSize::Full, false));
+                out.push(want((key, path, fallback), TargetSize::Full, false));
             }
         }
     } else if cur_key.source == Source::Camera || !(ctx.fit_cached)(cur_key) {
-        out.push(want((cur_key, cur_path), fit, false));
+        out.push(want((cur_key, cur_path, cur_fallback), fit, false));
     }
     for idx in prefetch_set(cur, PREFETCH_N, session.shots.len()) {
-        let (key, path) = route(idx);
+        let (key, path, fallback) = route(idx);
         if idx != cur && !(ctx.fit_cached)(key) {
-            out.push(want((key, path), fit, true));
+            out.push(want((key, path, fallback), fit, true));
         }
     }
     out
+}
+
+/// The shots whose develop failed this session (indices, so one folder only), and
+/// which of them the user has been told about. A failed shot routes to `Camera`
+/// from then on, so a broken file is never developed on every navigation.
+#[derive(Default)]
+pub struct DevelopFailures {
+    /// index -> whether the toast has been shown.
+    told: std::collections::HashMap<usize, bool>,
+}
+
+impl DevelopFailures {
+    /// Remember that `index` failed to develop. Idempotent: keeps the told flag.
+    pub fn record(&mut self, index: usize) {
+        self.told.entry(index).or_insert(false);
+    }
+
+    pub fn failed(&self, index: usize) -> bool {
+        self.told.contains_key(&index)
+    }
+
+    /// The "can't develop" toast, the first time it is asked for a failed shot
+    /// while RAW mode is on. With RAW mode off there is nothing to say and the
+    /// toast is kept for later.
+    pub fn take_toast(&mut self, index: usize, shot: &Shot, show_raw: bool) -> Option<String> {
+        let told = self.told.get_mut(&index)?;
+        if *told || !show_raw {
+            return None;
+        }
+        *told = true;
+        Some(format!("can't develop this RAW (.{})", raw_ext(shot)))
+    }
 }
 
 /// The outcome of pressing `r` on `shot`, given the RAW-mode flag BEFORE the press.
@@ -785,6 +832,21 @@ mod raw_source_tests {
             path: path.into(),
             target,
             thumb_first,
+            fallback: None,
+        }
+    }
+
+    /// A `Developed` want: `want` plus the camera image it falls back to.
+    fn want_d(
+        index: usize,
+        path: &str,
+        fallback: &str,
+        target: TargetSize,
+        thumb_first: bool,
+    ) -> Want {
+        Want {
+            fallback: Some(fallback.into()),
+            ..want(index, D, path, target, thumb_first)
         }
     }
 
@@ -819,6 +881,59 @@ mod raw_source_tests {
                 .collect(),
             0,
         )
+    }
+
+    #[test]
+    fn fallback_toast_once_per_shot() {
+        let nef = shot(Some("/s/S.JPG"), Some("/s/S.NEF"));
+        let mut f = DevelopFailures::default();
+        assert_eq!(f.take_toast(2, &nef, true), None); // not failed
+        f.record(2);
+        assert!(f.failed(2) && !f.failed(3));
+        assert_eq!(
+            f.take_toast(2, &nef, true).as_deref(),
+            Some("can't develop this RAW (.nef)")
+        );
+        assert_eq!(f.take_toast(2, &nef, true), None); // once per shot
+        f.record(2);
+        assert_eq!(f.take_toast(2, &nef, true), None); // re-recording doesn't re-arm it
+        f.record(4);
+        assert_eq!(f.take_toast(4, &nef, false), None); // RAW mode off: nothing to say, not used up
+        assert!(f.take_toast(4, &nef, true).is_some());
+    }
+
+    #[test]
+    fn failed_shot_routes_to_camera_and_develops_carry_a_fallback() {
+        let s = session_of(
+            vec![
+                shot(Some("/s/0.JPG"), Some("/s/0.RAF")),
+                shot(None, Some("/s/1.RAF")),
+                shot(Some("/s/2.JPG"), Some("/s/2.RAF")),
+            ],
+            0,
+        );
+        let got = wants(
+            &s,
+            &WantCtx {
+                show_raw: true,
+                zoomed: false,
+                preload: None,
+                failed: &|i| i == 2,
+                fit_cached: &|_| false,
+                full_cached: &|_| false,
+            },
+        );
+        let fb = |w: &Want| (w.key, w.path.clone(), w.fallback.clone());
+        let by = |i: usize| got.iter().find(|w| w.key.index == i).map(fb);
+        assert_eq!(
+            by(0),
+            Some((k(0, D), "/s/0.RAF".into(), Some("/s/0.JPG".into())))
+        );
+        assert_eq!(
+            by(1),
+            Some((k(1, D), "/s/1.RAF".into(), Some("/s/1.RAF".into())))
+        );
+        assert_eq!(by(2), Some((k(2, C), "/s/2.JPG".into(), None)));
     }
 
     #[test]
@@ -875,11 +990,11 @@ mod raw_source_tests {
             0,
         );
         let all_raw = vec![
-            want(0, D, "/s/0.RAF", F, false),
+            want_d(0, "/s/0.RAF", "/s/0.JPG", F, false),
             want(1, C, "/s/1.JPG", F, true),
-            want(2, D, "/s/2.RAF", F, true),
-            want(3, D, "/s/3.RAF", F, true),
-            want(4, D, "/s/4.RAF", F, true),
+            want_d(2, "/s/2.RAF", "/s/2.RAF", F, true),
+            want_d(3, "/s/3.RAF", "/s/3.JPG", F, true),
+            want_d(4, "/s/4.RAF", "/s/4.JPG", F, true),
         ];
         assert_eq!(run(&s, true, false, None, &[], &[]), all_raw);
         // A camera fit never satisfies a develop.
@@ -904,10 +1019,10 @@ mod raw_source_tests {
         assert_eq!(
             run(&s, true, true, Some(1), &[], &[]),
             vec![
-                want(0, D, "/s/0.RAF", F, false),
-                want(0, D, "/s/0.RAF", FULL, false),
-                want(1, D, "/s/1.RAF", FULL, false),
-                want(1, D, "/s/1.RAF", F, true),
+                want_d(0, "/s/0.RAF", "/s/0.JPG", F, false),
+                want_d(0, "/s/0.RAF", "/s/0.JPG", FULL, false),
+                want_d(1, "/s/1.RAF", "/s/1.JPG", FULL, false),
+                want_d(1, "/s/1.RAF", "/s/1.JPG", F, true),
                 want(2, C, "/s/2.JPG", F, true),
             ]
         );

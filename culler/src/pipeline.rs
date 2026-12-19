@@ -167,6 +167,9 @@ pub struct Want {
     pub path: PathBuf,
     pub target: TargetSize,
     pub thumb_first: bool, // filmstrip: try embedded EXIF thumbnail for instant first paint
+    /// `Developed` wants only: the shot's camera image (`request_for(shot, false, false).0`),
+    /// decoded in place of the develop if it fails. `None` for `Camera` wants.
+    pub fallback: Option<PathBuf>,
 }
 
 /// Full-resolution source size per decoded image (`DecodeResult::source_dims`).
@@ -420,6 +423,9 @@ pub struct DecodeResult {
     /// Full-resolution oriented size; `None` for the EXIF-thumbnail fast path
     /// and for placeholders (neither knows the real source size).
     pub source_dims: Option<(u32, u32)>,
+    /// True only on a `run_develop` fallback: the develop failed, and this is
+    /// the camera image (or a placeholder) standing in for it.
+    pub develop_failed: bool,
 }
 
 /// The EXIF-thumbnail first paint is a camera render: only a `Camera` want may
@@ -577,7 +583,7 @@ struct Lane {
 
 /// How one develop job ended.
 pub enum DevelopOutcome {
-    /// Finished: a result to deliver, or nothing to deliver (a failed neighbour).
+    /// Finished: a result to deliver (a failed develop delivers its camera fallback).
     Done(Option<DecodeResult>),
     /// Gave up because nobody wants it any more; wanted again, it runs again.
     Abandoned,
@@ -596,17 +602,34 @@ pub fn run_develop(
             target: w.target,
             image: Arc::new(img),
             source_dims: Some(dims),
+            develop_failed: false,
         })),
         Ok(None) => DevelopOutcome::Abandoned,
         Err(e) => {
             eprintln!("develop {:?} failed: {:?}", w.path, e);
-            // Placeholder only for the current shot, as on the JPEG path.
-            DevelopOutcome::Done((!w.thumb_first).then(|| DecodeResult {
+            // The failure must always reach the hop, whatever `thumb_first` says:
+            // a neighbour's develop still running when the user lands on it keeps
+            // its flag, and dropping its result would leave the current shot under
+            // `RAW...` with nothing recorded. Not re-checked against `still_wanted`:
+            // the camera decode is cheap and it is what records the failure. The
+            // result is `Camera`-sourced: nothing is ever cached under `Developed`
+            // that isn't a real develop.
+            let camera = w.fallback.as_deref().and_then(|p| {
+                decode_with_source_dims(p, w.target)
+                    .map_err(|e| eprintln!("camera fallback {p:?} failed: {e:?}"))
+                    .ok()
+            });
+            let (image, source_dims) = match camera {
+                Some((img, dims)) => (img, Some(dims)),
+                None => (placeholder_image(), None),
+            };
+            DevelopOutcome::Done(Some(DecodeResult {
                 req,
-                source: Source::Developed,
+                source: Source::Camera,
                 target: w.target,
-                image: Arc::new(placeholder_image()),
-                source_dims: None,
+                image: Arc::new(image),
+                source_dims,
+                develop_failed: true,
             }))
         }
     }
@@ -667,6 +690,7 @@ impl Pipeline {
                             target: want.target,
                             image: Arc::new(t),
                             source_dims: None,
+                            develop_failed: false,
                         });
                     }
                     // `Developed` wants never reach this queue: they run on the develop lane.
@@ -679,6 +703,7 @@ impl Pipeline {
                             target: want.target,
                             image: Arc::new(img),
                             source_dims: Some(dims),
+                            develop_failed: false,
                         }),
                         Ok(None) => {} // abandoned: nobody wants it any more
                         Err(e) => {
@@ -692,6 +717,7 @@ impl Pipeline {
                                     target: want.target,
                                     image: Arc::new(placeholder_image()),
                                     source_dims: None,
+                                    develop_failed: false,
                                 });
                             }
                             eprintln!("decode {:?} failed: {:?}", want.path, e);
@@ -1458,6 +1484,7 @@ mod worker_tests {
                 path: dng.clone(),
                 target: TargetSize::Fit(1600, 1000),
                 thumb_first: false,
+                fallback: None,
             };
             match source {
                 C => p.enqueue(want),
@@ -1480,6 +1507,7 @@ mod worker_tests {
             path: "/s/1.RAF".into(),
             target: TargetSize::Fit(1600, 1000),
             thumb_first,
+            fallback: None,
         };
         assert!(takes_exif_thumbnail(&w(C, true)));
         assert!(!takes_exif_thumbnail(&w(C, false)));
@@ -1498,6 +1526,7 @@ mod worker_tests {
                 TargetSize::Fit(1600, 1000)
             },
             thumb_first,
+            fallback: None,
         }
     }
 
@@ -1683,6 +1712,7 @@ mod worker_tests {
             path: fixture("synthetic_bayer.dng"),
             target: TargetSize::Fit(1600, 1000),
             thumb_first: false,
+            fallback: None,
         };
         let req = Request {
             index: 0,
@@ -1692,6 +1722,75 @@ mod worker_tests {
             run_develop(req, &want, &|| false),
             DevelopOutcome::Abandoned
         ));
+    }
+
+    #[test]
+    fn develop_error_returns_camera_image_flagged_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("S.NEF");
+        std::fs::write(&bad, b"not a raw at all").unwrap();
+        let want = Want {
+            key: k(4, D),
+            path: bad,
+            target: TargetSize::Fit(1600, 1000),
+            thumb_first: false,
+            fallback: Some(fixture("orientation_6.jpg")),
+        };
+        let req = Request {
+            index: 4,
+            generation: 1,
+        };
+        let DevelopOutcome::Done(Some(r)) = run_develop(req, &want, &|| true) else {
+            panic!("expected a fallback image")
+        };
+        assert_eq!((r.req.index, r.source, r.develop_failed), (4, C, true));
+        assert_eq!(r.source_dims, Some((80, 120))); // the JPEG's oriented size: a real image, not a placeholder
+    }
+
+    #[test]
+    fn develop_and_camera_failing_still_reports_the_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("S.NEF");
+        std::fs::write(&bad, b"not a raw at all").unwrap();
+        // A neighbour's develop (thumb_first) still running when the user lands
+        // on it must report too, or the current shot is left under `RAW...`.
+        for thumb_first in [false, true] {
+            for fallback in [Some(dir.path().join("missing.JPG")), None] {
+                let want = Want {
+                    key: k(4, D),
+                    path: bad.clone(),
+                    target: TargetSize::Fit(1600, 1000),
+                    thumb_first,
+                    fallback,
+                };
+                let req = Request {
+                    index: 4,
+                    generation: 1,
+                };
+                let DevelopOutcome::Done(Some(r)) = run_develop(req, &want, &|| true) else {
+                    panic!("the failure must reach the hop (thumb_first={thumb_first})")
+                };
+                assert_eq!(r.source_dims, None);
+                assert_eq!((r.source, r.develop_failed), (C, true));
+            }
+        }
+    }
+
+    #[test]
+    fn develop_failed_is_false_on_the_jpeg_path() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = Pipeline::spawn(1, move |r: DecodeResult| {
+            let _ = tx.send(r);
+        });
+        p.enqueue(Want {
+            key: k(0, C),
+            path: fixture("orientation_6.jpg"),
+            target: TargetSize::Fit(1600, 1000),
+            thumb_first: false,
+            fallback: None,
+        });
+        let r = rx.recv_timeout(Duration::from_secs(60)).expect("a result");
+        assert!(!r.develop_failed);
     }
 
     #[test]
@@ -1706,6 +1805,7 @@ mod worker_tests {
             path: dng.clone(),
             target,
             thumb_first: false,
+            fallback: None,
         };
         p.submit_develops(vec![
             want(TargetSize::Fit(1600, 1000)),

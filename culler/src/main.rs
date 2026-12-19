@@ -350,6 +350,9 @@ fn build_culling_ui(
     let full = Arc::new(Mutex::new(FullCache::new(2)));
     // Filled by the delivery hop (a `Send` closure, hence Arc<Mutex>).
     let dims: Arc<Mutex<DimsMap>> = Arc::new(Mutex::new(HashMap::new()));
+    // Shots whose develop failed (indices: one folder only). Written by the
+    // delivery hop, read by request_current, refresh_view and the `r` arm.
+    let failures = Arc::new(Mutex::new(ui::DevelopFailures::default()));
     // `usize::MAX` = nothing requested yet, so the first request is never "same".
     let shown = Arc::new(Mutex::new(LoupeShown {
         index: usize::MAX,
@@ -392,6 +395,7 @@ fn build_culling_ui(
     let cache_w = cache.clone();
     let full_w = full.clone();
     let dims_w = dims.clone();
+    let failures_w = failures.clone();
     let shown_w = shown.clone();
     let cur_w = current_shot.clone();
     let gen_w = current_gen.clone();
@@ -400,6 +404,7 @@ fn build_culling_ui(
         let cache_w = cache_w.clone();
         let full_w = full_w.clone();
         let dims_w = dims_w.clone();
+        let failures_w = failures_w.clone();
         let shown_w = shown_w.clone();
         let cur_w = cur_w.clone();
         let gen_w = gen_w.clone();
@@ -431,6 +436,21 @@ fn build_culling_ui(
                     index: res.req.index,
                     source: res.source,
                 };
+                // A develop that failed arrives as the `Camera` image it fell back
+                // to (never cached under `Developed`): remember it, then cache and
+                // paint-check it like any other camera delivery.
+                if res.develop_failed {
+                    failures_w.lock().unwrap().record(key.index);
+                }
+                // A neighbour's placeholder is dropped: that tile keeps its
+                // thumbnail or grey, as for a neighbour's failed JPEG decode, and
+                // landing on the shot later requests its camera image.
+                if res.develop_failed
+                    && res.source_dims.is_none()
+                    && key.index != cur_w.load(Ordering::SeqCst)
+                {
+                    return;
+                }
                 // Source size first: the zoom geometry and the R6 gate read it.
                 if let Some(d) = res.source_dims {
                     dims_w.lock().unwrap().insert(key, d);
@@ -496,6 +516,11 @@ fn build_culling_ui(
                 if for_shown && res.source_dims.is_some() {
                     app.invoke_viewport_changed();
                 }
+                // Last, with every guard dropped (the handler locks the same
+                // mutexes): the shot now routes to `Camera`, whose image is cached.
+                if res.develop_failed && key.index == cur_w.load(Ordering::SeqCst) {
+                    app.invoke_develop_failed();
+                }
             }
         });
     }));
@@ -523,6 +548,7 @@ fn build_culling_ui(
         let filter = filter.clone();
         let zoom = zoom.clone();
         let show_raw = show_raw.clone();
+        let failures = failures.clone();
         let cache = cache.clone();
         let full = full.clone();
         let shown = shown.clone();
@@ -548,8 +574,18 @@ fn build_culling_ui(
                 let cur = s.current;
                 current_shot.store(cur, Ordering::SeqCst); // delivery freshness anchor
                 let z = *zoom.borrow();
-                // Placeholder until develop failures are remembered.
-                let failed = |_: usize| false;
+                let failed = |i: usize| failures.lock().unwrap().failed(i);
+                // A failure found while this shot was a neighbour: tell the user
+                // the first time they land on it.
+                let toast = failures
+                    .lock()
+                    .unwrap()
+                    .take_toast(cur, &s.shots[cur], show_raw.get());
+                if let Some(t) = toast
+                    && let Some(app) = app_w.upgrade()
+                {
+                    app.invoke_show_toast(t.into(), -1);
+                }
                 let (_, source) = ui::request_for(&s.shots[cur], show_raw.get(), failed(cur));
                 let cur_key = CacheKey { index: cur, source };
                 // Point the delivery hop's paint rule at this shot + source.
@@ -692,15 +728,16 @@ fn build_culling_ui(
         let session = session.clone();
         let filter = filter.clone();
         let show_raw = show_raw.clone();
+        let failures = failures.clone();
         let cache = cache.clone();
         let shown = shown.clone();
         let app_w = app.as_weak();
         move || {
             let Some(app) = app_w.upgrade() else { return };
             let s = session.borrow();
-            // Placeholder until develop failures are remembered.
+            let failed = |i: usize| failures.lock().unwrap().failed(i);
             let wanted = s.shots.get(s.current).map_or(Source::Camera, |shot| {
-                ui::request_for(shot, show_raw.get(), false).1
+                ui::request_for(shot, show_raw.get(), failed(s.current)).1
             });
             let painted = {
                 let sh = shown.lock().unwrap();
@@ -730,7 +767,7 @@ fn build_culling_ui(
             // The shot's wanted image, else the other source's (a tile never
             // goes grey while its develop is pending), else grey.
             let mut thumb_for = |i: usize| {
-                let (_, source) = ui::request_for(&s.shots[i], show_raw.get(), false);
+                let (_, source) = ui::request_for(&s.shots[i], show_raw.get(), failed(i));
                 let key = CacheKey { index: i, source };
                 cache
                     .get(key)
@@ -757,6 +794,18 @@ fn build_culling_ui(
     {
         let refresh_view = refresh_view.clone();
         app.on_thumbs_updated(move || {
+            refresh_view();
+        });
+    }
+
+    // A develop failed for the current shot (raised by the delivery hop, which
+    // holds no guard): it now routes to `Camera`, whose image is cached, so it
+    // paints at once under a dim badge.
+    {
+        let request_current = request_current.clone();
+        let refresh_view = refresh_view.clone();
+        app.on_develop_failed(move || {
+            request_current();
             refresh_view();
         });
     }
@@ -842,6 +891,7 @@ fn build_culling_ui(
         let filter = filter.clone();
         let zoom = zoom.clone();
         let show_raw = show_raw.clone();
+        let failures = failures.clone();
         let last_forward = last_forward.clone();
         let request_current = request_current.clone();
         let zoom_apply = zoom_apply.clone();
@@ -982,9 +1032,13 @@ fn build_culling_ui(
                 Action::ToggleRawPreview => {
                     let outcome = {
                         let s = session.borrow();
-                        s.shots
-                            .get(s.current)
-                            .map(|shot| ui::on_raw_key(shot, show_raw.get(), false))
+                        s.shots.get(s.current).map(|shot| {
+                            ui::on_raw_key(
+                                shot,
+                                show_raw.get(),
+                                failures.lock().unwrap().failed(s.current),
+                            )
+                        })
                     };
                     if let Some(o) = outcome {
                         if o.flip {

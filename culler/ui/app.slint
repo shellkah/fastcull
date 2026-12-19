@@ -114,6 +114,11 @@ export component AppWindow inherits Window {
     // without waiting for the next user event (spec §12 "tiles refine lazily").
     callback thumbs-updated();
 
+    // Raised by the same hop when the CURRENT shot's RAW would not develop: the
+    // handler re-routes the shot to its camera image, now cached, and refreshes
+    // the HUD badge. Never raised for a neighbour.
+    callback develop-failed();
+
     // Apply dialog (Task 12): §6 workflow — gather/preview/confirm/apply/resume,
     // wired in `applyflow::wire_apply_dialog` (DESIGN.md §4 screens 2b/2c/2d).
     // `apply-open` itself landed in Task 11 so `InputContext::ApplyDialog` can
