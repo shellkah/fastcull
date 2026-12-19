@@ -31,7 +31,8 @@ journal.
   *Rest*. Auto-advance keeps you moving (toggle off with `--no-auto-advance`).
 - **RAW + JPEG as one shot** — the RAW sibling travels with its JPEG. A RAW
   with no JPEG, in any format rawler reads (RAF, CR3, NEF, ARW, DNG, …), is
-  cullable via its embedded preview, and `r` shows the RAW developed in-app
+  cullable via its embedded preview (ORF and SRW carry none, so they show a
+  placeholder until `r` develops them), and `r` shows the RAW developed in-app
   with a flat, neutral look.
 - **Non-destructive & resumable** — decisions live in a session sidecar; close
   and reopen and you pick up exactly where you left off.
@@ -189,7 +190,7 @@ Macs and Windows are not supported.
 ## Development
 
 ```sh
-cargo test --workspace        # 466 tests
+cargo test --workspace        # 467 tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
