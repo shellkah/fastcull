@@ -660,9 +660,14 @@ fn build_culling_ui(
                     fit_cached: &|key| cache.lock().unwrap().contains(key),
                     full_cached: &|key| full.lock().unwrap().get(key).is_some(),
                 };
-                for w in ui::wants(&s, &ctx) {
+                let (develops, camera): (Vec<_>, Vec<_>) = ui::wants(&s, &ctx)
+                    .into_iter()
+                    .partition(|w| w.key.source == Source::Developed);
+                for w in camera {
                     pipeline.enqueue(w);
                 }
+                // Every call, even empty: JPEG mode's empty batch abandons a running develop.
+                pipeline.submit_develops(develops);
             }
             // The photo (or zoom mode) changed: re-lay out for the new dims.
             relayout();
@@ -1350,6 +1355,7 @@ fn flush_on_exit(ui: &CullingUi) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    pipeline::quiet_develop_panics();
     let cli = Cli::parse();
     let auto_advance = !cli.no_auto_advance;
     let buckets = resolve_buckets(&cli);

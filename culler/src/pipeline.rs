@@ -131,8 +131,8 @@ mod scheduler_tests {
 }
 
 use culler_core::decode::{DecodedImage, TargetSize, decode_with_source_dims, embedded_thumbnail};
-use culler_core::develop::{develop_with_source_dims, develop_with_source_dims_while};
-use std::collections::HashMap;
+use culler_core::develop::develop_with_source_dims_while;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 /// Which image of a shot a decode is: the camera's own (its JPEG, or a RAW-only
@@ -400,9 +400,9 @@ mod cache_tests {
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Condvar, Mutex};
 
 /// A job for a worker. `req` carries the generation for latest-wins dropping.
 pub struct DecodeRequest {
@@ -442,6 +442,169 @@ pub fn to_slint_image(img: &DecodedImage) -> Image {
 pub struct Pipeline {
     tx: Sender<DecodeRequest>,
     pub generation: Arc<AtomicU64>,
+    lane: Arc<Lane>,
+}
+
+/// A job's identity on the develop lane: the shot's image and whether it is the
+/// full-resolution frame. Fit and Full of one shot are separate jobs. Never
+/// compare `Want`s for identity: they carry more than which job they are.
+pub type JobId = (CacheKey, bool);
+
+pub fn job_id(w: &Want) -> JobId {
+    (w.key, w.target == TargetSize::Full)
+}
+
+/// The develop lane's schedule (pure; the lane thread wraps it in a lock). The
+/// latest batch replaces the pending jobs, in priority order, and the running
+/// develop keeps going only while that batch still lists it.
+#[derive(Default)]
+pub struct DevelopQueue {
+    /// The latest batch's job ids, in priority order.
+    wanted: Vec<JobId>,
+    generation: u64,
+    pending: VecDeque<(Request, Want)>,
+    running: Option<(Request, Want)>,
+    closed: bool,
+}
+
+impl DevelopQueue {
+    /// Adopt `batch` (highest priority first) as the whole of what is wanted.
+    pub fn replace(&mut self, batch: Vec<Want>, generation: u64) {
+        if self.closed {
+            return;
+        }
+        self.wanted = batch.iter().map(job_id).collect();
+        self.generation = generation;
+        let running = self.running.as_ref().map(|(_, w)| job_id(w));
+        self.pending = batch
+            .into_iter()
+            .filter(|w| Some(job_id(w)) != running)
+            .map(|w| {
+                let req = Request {
+                    index: w.key.index,
+                    generation,
+                };
+                (req, w)
+            })
+            .collect();
+    }
+
+    /// Take the next job to run, or `None` when idle or closed.
+    pub fn next(&mut self) -> Option<(Request, Want)> {
+        if self.closed {
+            return None;
+        }
+        let job = self.pending.pop_front()?;
+        self.running = Some(job.clone());
+        Some(job)
+    }
+
+    /// Whether the latest batch still lists `id` (false once closed).
+    pub fn still_wanted(&self, id: JobId) -> bool {
+        !self.closed && self.wanted.contains(&id)
+    }
+
+    /// The running job ended. One that gave up but is wanted again goes back at
+    /// its batch place; a finished one (delivered or failed) is never requeued.
+    pub fn finish(&mut self, abandoned: bool) {
+        let Some((_, want)) = self.running.take() else {
+            return;
+        };
+        let id = job_id(&want);
+        if !abandoned || self.closed || self.pending.iter().any(|(_, w)| job_id(w) == id) {
+            return;
+        }
+        let Some(place) = self.wanted.iter().position(|j| *j == id) else {
+            return;
+        };
+        let at = self
+            .pending
+            .iter()
+            .position(|(_, w)| {
+                self.wanted
+                    .iter()
+                    .position(|j| *j == job_id(w))
+                    .is_some_and(|p| p > place)
+            })
+            .unwrap_or(self.pending.len());
+        let req = Request {
+            index: want.key.index,
+            generation: self.generation,
+        };
+        self.pending.insert(at, (req, want));
+    }
+
+    /// Stop for good: nothing is wanted, nothing runs.
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.pending.clear();
+        self.wanted.clear();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+}
+
+/// The develop lane's shared state: its schedule and the wake-up for its thread.
+struct Lane {
+    queue: Mutex<DevelopQueue>,
+    ready: Condvar,
+}
+
+/// How one develop job ended.
+pub enum DevelopOutcome {
+    /// Finished: a result to deliver, or nothing to deliver (a failed neighbour).
+    Done(Option<DecodeResult>),
+    /// Gave up because nobody wants it any more; wanted again, it runs again.
+    Abandoned,
+}
+
+/// Run one develop. `still_wanted` is polled by the develop at its checkpoints.
+pub fn run_develop(
+    req: Request,
+    w: &Want,
+    still_wanted: &(dyn Fn() -> bool + Sync),
+) -> DevelopOutcome {
+    match develop_with_source_dims_while(&w.path, w.target, still_wanted) {
+        Ok(Some((img, dims))) => DevelopOutcome::Done(Some(DecodeResult {
+            req,
+            source: Source::Developed,
+            target: w.target,
+            image: Arc::new(img),
+            source_dims: Some(dims),
+        })),
+        Ok(None) => DevelopOutcome::Abandoned,
+        Err(e) => {
+            eprintln!("develop {:?} failed: {:?}", w.path, e);
+            // Placeholder only for the current shot, as on the JPEG path.
+            DevelopOutcome::Done((!w.thumb_first).then(|| DecodeResult {
+                req,
+                source: Source::Developed,
+                target: w.target,
+                image: Arc::new(placeholder_image()),
+                source_dims: None,
+            }))
+        }
+    }
+}
+
+/// True for the develop pool's workers (`develop-<digits>`), not the lane thread.
+fn is_develop_pool_thread(name: Option<&str>) -> bool {
+    name.and_then(|n| n.strip_prefix("develop-"))
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Silence the panic message on the develop pool's workers: a caught rawler
+/// panic already reaches the user as a `DecodeError`, and a damaged file would
+/// otherwise print thousands of lines. Every other thread keeps the old hook.
+pub fn quiet_develop_panics() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !is_develop_pool_thread(std::thread::current().name()) {
+            previous(info);
+        }
+    }));
 }
 
 impl Pipeline {
@@ -483,17 +646,9 @@ impl Pipeline {
                             source_dims: None,
                         });
                     }
-                    // Developed jobs share this queue for now; they get their
-                    // own lane next.
-                    let decoded = match (want.key.source, want.target) {
-                        (Source::Camera, t) => decode_with_source_dims(&want.path, t).map(Some),
-                        (Source::Developed, TargetSize::Full) => {
-                            develop_with_source_dims_while(&want.path, TargetSize::Full, &|| {
-                                !Scheduler::is_stale(&job.req, generation.load(Ordering::SeqCst))
-                            })
-                        }
-                        (Source::Developed, t) => develop_with_source_dims(&want.path, t).map(Some),
-                    };
+                    // `Developed` wants never reach this queue: they run on the develop lane.
+                    debug_assert_eq!(want.key.source, Source::Camera);
+                    let decoded = decode_with_source_dims(&want.path, want.target).map(Some);
                     match decoded {
                         Ok(Some((img, dims))) => on_ready(DecodeResult {
                             req: job.req,
@@ -522,7 +677,52 @@ impl Pipeline {
                 }
             });
         }
-        Pipeline { tx, generation }
+        let lane = Arc::new(Lane {
+            queue: Mutex::new(DevelopQueue::default()),
+            ready: Condvar::new(),
+        });
+        {
+            // One thread: a develop already uses the whole develop pool. It holds
+            // the lane, never the Pipeline, so dropping the Pipeline can close it.
+            let lane = lane.clone();
+            let on_ready = on_ready.clone();
+            std::thread::Builder::new()
+                .name("develop-lane".into())
+                .spawn(move || {
+                    loop {
+                        let (req, want) = {
+                            let mut q = lane.queue.lock().unwrap();
+                            loop {
+                                if q.is_closed() {
+                                    return;
+                                }
+                                if let Some(job) = q.next() {
+                                    break job;
+                                }
+                                q = lane.ready.wait(q).unwrap();
+                            }
+                        };
+                        // No lock is held while the develop or `on_ready` runs.
+                        let id = job_id(&want);
+                        let outcome = run_develop(req, &want, &|| {
+                            lane.queue.lock().unwrap().still_wanted(id)
+                        });
+                        lane.queue
+                            .lock()
+                            .unwrap()
+                            .finish(matches!(outcome, DevelopOutcome::Abandoned));
+                        if let DevelopOutcome::Done(Some(result)) = outcome {
+                            on_ready(result);
+                        }
+                    }
+                })
+                .expect("spawn develop lane");
+        }
+        Pipeline {
+            tx,
+            generation,
+            lane,
+        }
     }
 
     /// Bump the shared generation (call once per navigation) and return the new value.
@@ -530,8 +730,18 @@ impl Pipeline {
         self.generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// Enqueue a request stamped with the current generation.
+    /// Replace the develop lane's work with `batch`: `Developed` wants in priority
+    /// order, stamped with the current generation. An empty batch (JPEG mode)
+    /// abandons a running develop.
+    pub fn submit_develops(&self, batch: Vec<Want>) {
+        let r#gen = self.generation.load(Ordering::SeqCst);
+        self.lane.queue.lock().unwrap().replace(batch, r#gen);
+        self.lane.ready.notify_one();
+    }
+
+    /// Enqueue a `Camera` request stamped with the current generation.
     pub fn enqueue(&self, want: Want) {
+        debug_assert_eq!(want.key.source, Source::Camera);
         let r#gen = self.generation.load(Ordering::SeqCst);
         let _ = self.tx.send(DecodeRequest {
             req: Request {
@@ -540,6 +750,14 @@ impl Pipeline {
             },
             want,
         });
+    }
+}
+
+impl Drop for Pipeline {
+    /// Stop the develop lane: the running develop gives up at its next checkpoint.
+    fn drop(&mut self) {
+        self.lane.queue.lock().unwrap().close();
+        self.lane.ready.notify_all();
     }
 }
 
@@ -1052,12 +1270,16 @@ mod worker_tests {
         });
         let dng = fixture("synthetic_bayer.dng");
         for source in [C, D] {
-            p.enqueue(Want {
+            let want = Want {
                 key: k(0, source),
                 path: dng.clone(),
                 target: TargetSize::Fit(1600, 1000),
                 thumb_first: false,
-            });
+            };
+            match source {
+                C => p.enqueue(want),
+                D => p.submit_develops(vec![want]),
+            }
         }
         let mut dims = HashMap::new();
         for _ in 0..2 {
@@ -1081,6 +1303,189 @@ mod worker_tests {
         // A RAF's EXIF thumbnail is a camera render: cached under the Developed key it
         // would paint as "developed" under an accent badge.
         assert!(!takes_exif_thumbnail(&w(D, true)));
+    }
+
+    fn w(index: usize, full: bool, thumb_first: bool) -> Want {
+        Want {
+            key: k(index, D),
+            path: format!("/s/{index}.RAF").into(),
+            target: if full {
+                TargetSize::Full
+            } else {
+                TargetSize::Fit(1600, 1000)
+            },
+            thumb_first,
+        }
+    }
+
+    #[test]
+    fn develop_queue_runs_the_batch_in_priority_order() {
+        let mut q = DevelopQueue::default();
+        q.replace(
+            vec![
+                w(5, false, false),
+                w(5, true, false),
+                w(6, true, false),
+                w(6, false, true),
+                w(4, false, true),
+            ],
+            7,
+        );
+        for (index, full) in [(5, false), (5, true), (6, true), (6, false), (4, false)] {
+            let (r, j) = q.next().unwrap();
+            assert_eq!(
+                (r.index, r.generation, job_id(&j)),
+                (index, 7, (k(index, D), full))
+            );
+            q.finish(false);
+        }
+        assert!(q.next().is_none());
+    }
+
+    #[test]
+    fn replace_drops_what_the_new_batch_no_longer_wants() {
+        let mut q = DevelopQueue::default();
+        q.replace(vec![w(1, false, true), w(2, false, true)], 1);
+        let (_, a) = q.next().unwrap();
+        q.replace(vec![w(3, false, true)], 2); // a jump: 1 and 2 left the window
+        assert!(!q.still_wanted(job_id(&a))); // the running develop gives up at its next checkpoint
+        q.finish(true); // abandoned and unwanted: not requeued
+        let (r, j) = q.next().unwrap();
+        assert_eq!((r.generation, j.key.index), (2, 3));
+        assert!(q.next().is_none()); // 2 was dropped
+    }
+
+    #[test]
+    fn the_running_job_is_not_queued_twice() {
+        let mut q = DevelopQueue::default();
+        q.replace(vec![w(1, false, true), w(2, false, true)], 1);
+        let (_, a) = q.next().unwrap();
+        q.replace(vec![w(1, false, true), w(3, false, true)], 2);
+        assert!(q.still_wanted(job_id(&a)));
+        q.finish(false);
+        assert_eq!(q.next().unwrap().1.key.index, 3);
+        assert!(q.next().is_none());
+    }
+
+    #[test]
+    fn an_abandoned_job_wanted_again_keeps_its_batch_place() {
+        let mut q = DevelopQueue::default();
+        let (a, c, d) = (w(1, false, true), w(3, false, true), w(4, false, true));
+        q.replace(vec![a.clone()], 1);
+        q.next().unwrap();
+        q.replace(vec![], 2);
+        q.replace(vec![c, a, d], 3);
+        q.finish(true);
+        for index in [3, 1, 4] {
+            let (r, j) = q.next().unwrap();
+            assert_eq!((j.key.index, r.generation), (index, 3));
+        }
+    }
+
+    #[test]
+    fn a_failed_develop_is_not_requeued() {
+        let mut q = DevelopQueue::default();
+        q.replace(vec![w(1, false, true)], 1);
+        q.next().unwrap();
+        q.finish(false);
+        assert!(q.next().is_none());
+    }
+
+    #[test]
+    fn fit_and_full_of_one_shot_are_separate_jobs() {
+        let mut q = DevelopQueue::default();
+        q.replace(vec![w(5, false, false), w(5, true, false)], 1);
+        let (_, fit) = q.next().unwrap();
+        q.replace(vec![w(5, true, false)], 2);
+        assert!(!q.still_wanted(job_id(&fit)));
+        assert!(q.still_wanted((k(5, D), true)));
+        q.finish(true);
+        assert_eq!(job_id(&q.next().unwrap().1), (k(5, D), true));
+    }
+
+    #[test]
+    fn raw_mode_off_abandons_the_running_develop() {
+        let mut q = DevelopQueue::default();
+        let a = w(1, false, true);
+        q.replace(vec![a.clone()], 1);
+        q.next().unwrap();
+        q.replace(vec![], 2);
+        assert!(!q.still_wanted(job_id(&a)));
+        q.finish(true);
+        assert!(q.next().is_none());
+    }
+
+    #[test]
+    fn closing_stops_the_lane() {
+        let mut q = DevelopQueue::default();
+        let a = w(1, false, true);
+        q.replace(vec![a.clone(), w(2, false, true)], 1);
+        q.next().unwrap();
+        q.close();
+        assert!(q.is_closed());
+        assert!(!q.still_wanted(job_id(&a)));
+        assert!(q.next().is_none());
+        q.replace(vec![w(3, false, true)], 2);
+        assert!(q.next().is_none());
+        q.finish(true);
+        assert!(q.next().is_none());
+    }
+
+    #[test]
+    fn develop_pool_threads_are_recognised() {
+        for name in ["develop-0", "develop-13"] {
+            assert!(is_develop_pool_thread(Some(name)), "{name}");
+        }
+        for name in ["develop-lane", "develop-", "develop-1a", "main"] {
+            assert!(!is_develop_pool_thread(Some(name)), "{name}");
+        }
+        assert!(!is_develop_pool_thread(None));
+    }
+
+    #[test]
+    fn run_develop_gives_up_when_unwanted() {
+        let want = Want {
+            key: k(0, D),
+            path: fixture("synthetic_bayer.dng"),
+            target: TargetSize::Fit(1600, 1000),
+            thumb_first: false,
+        };
+        let req = Request {
+            index: 0,
+            generation: 1,
+        };
+        assert!(matches!(
+            run_develop(req, &want, &|| false),
+            DevelopOutcome::Abandoned
+        ));
+    }
+
+    #[test]
+    fn lane_develops_fit_then_full_in_order() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = Pipeline::spawn(1, move |r: DecodeResult| {
+            let _ = tx.send(r);
+        });
+        let dng = fixture("synthetic_bayer.dng");
+        let want = |target| Want {
+            key: k(0, D),
+            path: dng.clone(),
+            target,
+            thumb_first: false,
+        };
+        p.submit_develops(vec![
+            want(TargetSize::Fit(1600, 1000)),
+            want(TargetSize::Full),
+        ]);
+        let fit = rx.recv_timeout(Duration::from_secs(60)).expect("fit");
+        let full = rx.recv_timeout(Duration::from_secs(60)).expect("full");
+        assert_eq!(fit.target, TargetSize::Fit(1600, 1000));
+        assert_eq!(full.target, TargetSize::Full);
+        for r in [&fit, &full] {
+            assert_eq!(r.source, D);
+            assert_eq!(r.source_dims, Some((148, 224)));
+        }
+        assert_eq!((full.image.w, full.image.h), (148, 224));
     }
 }
 
