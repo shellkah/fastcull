@@ -253,7 +253,8 @@ fn read_orientation(data: &[u8]) -> u16 {
 }
 
 /// Decode `path` at/around `target`, apply EXIF orientation, return straight RGBA8.
-/// Accepts a JPEG or a previewable RAW (Fuji RAF today, via its embedded JPEG preview).
+/// Accepts a JPEG, a Fuji RAF (its embedded JPEG, zero-copy) or any other rawler RAW
+/// (its camera preview, via rawler).
 /// Errors: unreadable file -> `Io`; bytes that are neither a JPEG nor a previewable
 /// RAW -> `Unsupported`; corrupt/undecodable JPEG -> `Decode(msg)`. Never panics on bad input.
 pub fn decode(path: &Path, target: TargetSize) -> Result<DecodedImage, DecodeError> {
@@ -273,14 +274,16 @@ fn header_dims(jpeg: &[u8]) -> Result<(u32, u32), DecodeError> {
 /// Like [`decode`], but also returns the photo's full-resolution size AFTER EXIF
 /// orientation, i.e. what a `TargetSize::Full` decode would yield — even when
 /// `target` is a fit/scaled decode. Zoom geometry and the zoom-% label need it
-/// while only the fit-size decode is on screen. Read from the JPEG header only.
+/// while only the fit-size decode is on screen. For a JPEG or RAF the size comes from
+/// the JPEG header; other RAWs report the oriented preview size.
 pub fn decode_with_source_dims(
     path: &Path,
     target: TargetSize,
 ) -> Result<(DecodedImage, (u32, u32)), DecodeError> {
     let data = std::fs::read(path).map_err(DecodeError::Io)?;
-    // The JPEG bytes to decode: the file itself if it's a JPEG, else a RAW's
-    // embedded JPEG preview (Fuji RAF today). Neither branch copies.
+    // The JPEG bytes to decode: the file itself if it's a JPEG, else a RAF's
+    // embedded JPEG preview; other rawler RAWs take the branch below. The JPEG
+    // and RAF branches don't copy.
     let jpeg: &[u8] = if is_jpeg(&data) {
         &data
     } else if let Some(slice) = crate::raw::embedded_jpeg(&data) {

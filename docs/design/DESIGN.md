@@ -196,7 +196,7 @@ Each screen has a screenshot in `screens/`. `v1` column: **Build** = required by
 
 ### 1b — Main culling view · `screens/1b-main.png` · Task 8–10
 Photo full-bleed `fit`; chrome floats as `panel-hud` overlays inset **14px** from edges.
-- **top-left** (Build): `IMG_2047.JPG` (Mono 500 12, `text`) + `RAW` badge (Mono 600 9, border `#45484e`, r-sm) + `1205/2000` (Mono 10.5, `text-dim`).
+- **top-left** (Build): `IMG_2047.JPG` (Mono 500 12, `text`) + `RAW` badge (Mono 600 9, border `#45484e`, r-sm; states: dim `RAW` = a RAW exists, camera image up; accent `RAW` = the developed RAW is up; dim `RAW…` = the develop is pending; amber `RAW ONLY` = no JPEG, and in RAW mode the accent or pending `RAW` badge sits beside it) + `1205/2000` (Mono 10.5, `text-dim`).
 - **top-right** (Build): per-tier **counts pill** — 5× `dot(6px) + number`, order best·pick·keep·rest·reject — then the current-tier **badge** `PICK` (`accent-primary` fill, `on-accent` text, r-md, shadow `0 2px 8px/.4`). Badge color = current tier.
 - **bottom-left panel** (mixed): tag chips (Build — chip-bg r-sm, `text-2`) · **histogram** 30 bars `rgba(255,255,255,.32)` (Defer) · **EXIF line** `1/250s · ƒ2.8 · ISO 400 · 85mm` (Defer).
 - **bottom-right** (Optional): `?` help button — 30px circle, `panel-hud`, border `.12`.

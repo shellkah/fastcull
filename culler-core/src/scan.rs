@@ -1,9 +1,9 @@
 //! Folder scan: a flat (non-recursive) walk that groups files by filename stem
 //! into `Shot`s and sorts them into a stable, capture-time filmstrip order.
 //!
-//! A shot needs a JPEG or a previewable RAW (Fuji RAF today, via its embedded
-//! JPEG). A RAW-only stem with no embedded-preview extractor (CR3/NEF/…) is
-//! not a cullable shot — it is surfaced separately by `scan_report`.
+//! A shot needs a JPEG or a RAW whose extension rawler reads
+//! (`raw::preview_supported`), and a RAW-only stem of any such format is
+//! cullable. `scan_report`'s `raw_only` keeps stems whose RAW rawler can't read.
 //! Zero GUI dependencies.
 
 use crate::model::{CaptureTime, ExifSummary, JPEG_EXTS, RAW_EXTS, Shot};

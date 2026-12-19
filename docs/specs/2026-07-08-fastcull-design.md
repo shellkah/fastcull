@@ -1,7 +1,7 @@
 # FastCull — Design Spec
 
 **Date:** 2026-07-08
-**Status:** Draft — rev 6 (2026-12-15: smooth loupe zoom — `Z`/`+`/`-`/wheel/double-click, fit…400% in 1.25× steps stopping at 100%, keyboard pan, mini-map, level + spot carry across photos, and a 2-frame full-res cache with next-shot preload); rev 5 (2026-07-27: the Apply dialog's destination now defaults to `<source>/sorted` with a `Choose…` folder picker and an automatic preview; a completed Apply — or a recovery of the session's own interrupted Apply — returns to the startup screen; rev 4 2026-07-10: §8 `Published` journal state closes the cross-FS publish→unlink resume ambiguity, malformed journals refused gracefully, bucket-dir fsyncs make sidecar publishes durable before journal removal; rev 3 2026-07-09: §8 cross-FS durability ordering fixed, journal lifecycle + resume reconciliation specified, in-flight-apply breadcrumb added; rev 2 folded v1 review feedback)
+**Status:** Draft — rev 7 (2026-12-18: developed RAW view — r shows a RAW demosaiced in-app by rawler with a flat, neutral look; RAW-only stems of every rawler format are cullable; see docs/superpowers/specs/2026-12-14-raw-develop-design.md), rev 6 (2026-12-15: smooth loupe zoom — `Z`/`+`/`-`/wheel/double-click, fit…400% in 1.25× steps stopping at 100%, keyboard pan, mini-map, level + spot carry across photos, and a 2-frame full-res cache with next-shot preload); rev 5 (2026-07-27: the Apply dialog's destination now defaults to `<source>/sorted` with a `Choose…` folder picker and an automatic preview; a completed Apply — or a recovery of the session's own interrupted Apply — returns to the startup screen; rev 4 2026-07-10: §8 `Published` journal state closes the cross-FS publish→unlink resume ambiguity, malformed journals refused gracefully, bucket-dir fsyncs make sidecar publishes durable before journal removal; rev 3 2026-07-09: §8 cross-FS durability ordering fixed, journal lifecycle + resume reconciliation specified, in-flight-apply breadcrumb added; rev 2 folded v1 review feedback)
 **Author:** Yoann (with Claude)
 
 ---
@@ -32,7 +32,7 @@ large shoots.
   verified move, and a crash mid-apply is recoverable from a journal.
 
 **Non-goals (v1)**
-- RAW demosaicing / true RAW rendering (we always display the JPEG).
+- RAW editing (exposure/WB sliders, curves, presets); the developed RAW view has one fixed flat look *(rev 7: RAW demosaicing is in)*.
 - Photo editing, adjustments, export/resize.
 - Cross-platform packaging (Linux-only, personal tool). **Superseded** by the
   2026-07-18 macOS port (`docs/specs/2026-07-18-macos-port-design.md`).
@@ -44,8 +44,9 @@ large shoots.
 ## 3. Context
 
 - **Audience:** just the author, running on one Linux machine.
-- **Formats:** shoots are `jpg + raw` pairs, or `jpg`-only. There is always a
-  JPEG to display; RAW is never the display source.
+- **Formats:** shoots are `jpg + raw` pairs, JPEG-only, or RAW-only of any format
+  rawler reads *(rev 7)*. The default view is the JPEG, or a RAW-only shot's
+  embedded preview; `r` shows the RAW developed in-app.
 - **Priorities:** build speed and raw runtime performance over UI polish and packaging.
 
 ## 4. Stack
@@ -418,7 +419,7 @@ gold = best, red = reject.
 |---|---|
 | Language | Rust |
 | GUI framework | Slint (over egui / Tauri) |
-| Formats | JPEG display; RAW+JPEG paired by stem; RAW-only deferred |
+| Formats | JPEG display; RAW+JPEG paired by stem; RAW-only of any rawler format cullable via its embedded preview, `r` shows the developed RAW *(rev 7)* |
 | Classification | Tiers {Rest (residual), Keep, Pick, Best, Reject} + free-form tags |
 | Undecided vs. residual | `Decision.tier: Option<Tier>` + `visited` flag — distinguishes "never seen" from "seen, left in Rest"; `Tab` targets unvisited; HUD shows real progress *(rev 2)* |
 | Residual naming | "Culled" → "Rest" — *culled* reads as *rejected*; `01_culled` would invite a mistaken `rm` later *(rev 2)* |

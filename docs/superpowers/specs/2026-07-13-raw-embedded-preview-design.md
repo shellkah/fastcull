@@ -1,5 +1,7 @@
 # FastCull — RAW embedded-preview (Fuji RAF) + JPEG⇄RAW toggle
 
+> Superseded in part (2026-12-14) by [`2026-12-14-raw-develop-design.md`](2026-12-14-raw-develop-design.md): `r` now shows a RAW developed in-app, and RAW-only stems of every rawler format are cullable. The RAF preview extractor still drives the default view.
+
 **Date:** 2026-07-13
 **Status:** Approved 2026-07-13 — ready for implementation planning
 **Relates to:** [`docs/design/DESIGN.md`](../../design/DESIGN.md) §4 (screen 1b), §10 (placeholder tile) · [`docs/specs/2026-07-08-fastcull-design.md`](../../specs/2026-07-08-fastcull-design.md) (base spec, phase-2 "embedded-preview extraction") · [`docs/design/2026-07-08-darktable-integration-exploration.md`](../../design/2026-07-08-darktable-integration-exploration.md) §7 ("RAW-only rolls")

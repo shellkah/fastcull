@@ -29,8 +29,10 @@ journal.
 
 - **Single-key tiering** — Keep / Pick / Best / Reject, or leave in the residual
   *Rest*. Auto-advance keeps you moving (toggle off with `--no-auto-advance`).
-- **RAW + JPEG as one shot** — the RAW sibling travels with its JPEG; a Fuji
-  **`.RAF`** with no JPEG is shown via its embedded preview.
+- **RAW + JPEG as one shot** — the RAW sibling travels with its JPEG. A RAW
+  with no JPEG, in any format rawler reads (RAF, CR3, NEF, ARW, DNG, …), is
+  cullable via its embedded preview, and `r` shows the RAW developed in-app
+  with a flat, neutral look.
 - **Non-destructive & resumable** — decisions live in a session sidecar; close
   and reopen and you pick up exactly where you left off.
 - **Crash-safe Apply** — moves are journaled; an interrupted Apply is detected on
@@ -155,7 +157,7 @@ summary, ready for the next shoot.
 | `←` / `Backspace` | Previous shot | `2` | Pick |
 | `Tab` | Next unvisited | `3` | Best |
 | `Z` | Toggle zoom (level + spot persist) | `X` | Reject |
-| `R` | Toggle RAW / JPEG preview | `` ` `` / `0` | Rest (clear tier) |
+| `R` | Toggle developed RAW / JPEG (camera preview for RAW-only) | `` ` `` / `0` | Rest (clear tier) |
 | `F` | Cycle filter | `U` | Undo last decision |
 | `Return` | Toggle loupe focus | `T` | Add tags |
 | `F11` | Fullscreen | `A` | **Apply** |
@@ -187,7 +189,7 @@ Macs and Windows are not supported.
 ## Development
 
 ```sh
-cargo test --workspace        # 299 tests
+cargo test --workspace        # 466 tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
@@ -201,3 +203,8 @@ engine, persistence) and **`culler`** (the Slint GUI + CLI, which builds the
 ## License
 
 [MIT](LICENSE) © 2026 Yoann (shellkah)
+
+FastCull links [rawler](https://github.com/dnglab/dnglab) (LGPL-2.1) for RAW
+decoding. Its licence, source pointer and the other bundled crates' notices are
+in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md), shipped with every
+release.

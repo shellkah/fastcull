@@ -30,6 +30,12 @@ sudo apt install -y pkg-config libturbojpeg0-dev libfontconfig1-dev \
 comment in `culler-core/Cargo.toml`, read it before touching that dependency. `clang/libclang` is
 for skia-safe's bindgen (Slint's Skia renderer).
 
+`culler-core` uses **rawler 0.8**, pure Rust and LGPL-2.1, with no system package. Every
+rawler call runs in `develop::pool()` behind `develop::guarded`. Releases ship
+`THIRD_PARTY_LICENSES.md` (regenerate with
+`python3 -I scripts/third-party-licenses.py > THIRD_PARTY_LICENSES.md` when dependencies
+change). The root `Cargo.toml` turns off rawler's overflow checks in dev builds.
+
 ### macOS build environment
 
 macOS builds link Homebrew's **libjpeg-turbo 3.x** (which keeps the legacy
@@ -59,6 +65,9 @@ cargo clippy --workspace --all-targets -- -D warnings    # gate — a warning fa
 cargo run -p culler -- <folder-of-shots>                 # launch the GUI
 ```
 
+Never run a blanket `cargo test -- --ignored` (it rewrites the committed DNG fixtures);
+real-camera tests read `FASTCULL_RAW_SAMPLES=<dir>`.
+
 CI (`.github/workflows/ci.yml`) runs build + test on **Linux and macOS** (x86_64 + aarch64 each),
 plus fmt + clippy on Linux x86_64. "Green locally, red in CI" is almost always an unformatted file or a clippy warning — run
 both gates before pushing.
@@ -74,7 +83,7 @@ app and driving the surface you touched.
   to `00_rejected`, never unlinked. Do not add a delete/unlink path in v1.
 - **Nothing touches disk until Apply.** Decisions live in a resumable session sidecar, and a crash
   mid-Apply is recoverable from a journal. Preserve this when editing `apply`/`persist`/`plan`.
-- **Display source is always a JPEG** (RAW shows its embedded preview; no demosaic).
+- **Display source:** the default view is the JPEG, or a RAW-only shot's embedded camera preview; `r` shows the RAW developed in-app by rawler (`culler-core::develop`, a fixed flat neutral look). A RAW that won't develop falls back to the camera image; no develop runs while RAW mode is off.
 
 ## Releasing
 
