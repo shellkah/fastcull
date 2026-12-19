@@ -457,6 +457,14 @@ pub fn job_id(w: &Want) -> JobId {
 /// The develop lane's schedule (pure; the lane thread wraps it in a lock). The
 /// latest batch replaces the pending jobs, in priority order, and the running
 /// develop keeps going only while that batch still lists it.
+///
+/// A develop that finished (delivered or failed) is remembered in `done` and not
+/// queued again while batches keep listing it: the delivery hop caches its result
+/// on the event loop only after `finish`, so a `request_current` in that gap still
+/// sees the job as uncached and lists it. An id a batch no longer lists drops out
+/// of `done`, so a later batch wanting it runs it again. Residual: a delivered
+/// result the hop doesn't cache, while every batch keeps listing it, won't re-run
+/// (the hop caches every Fit, and a listed Full is in the keep set).
 #[derive(Default)]
 pub struct DevelopQueue {
     /// The latest batch's job ids, in priority order.
@@ -464,6 +472,8 @@ pub struct DevelopQueue {
     generation: u64,
     pending: VecDeque<(Request, Want)>,
     running: Option<(Request, Want)>,
+    /// Finished jobs whose result may not be cached yet.
+    done: Vec<JobId>,
     closed: bool,
 }
 
@@ -475,10 +485,13 @@ impl DevelopQueue {
         }
         self.wanted = batch.iter().map(job_id).collect();
         self.generation = generation;
+        let wanted = &self.wanted;
+        self.done.retain(|id| wanted.contains(id));
         let running = self.running.as_ref().map(|(_, w)| job_id(w));
+        let done = &self.done;
         self.pending = batch
             .into_iter()
-            .filter(|w| Some(job_id(w)) != running)
+            .filter(|w| Some(job_id(w)) != running && !done.contains(&job_id(w)))
             .map(|w| {
                 let req = Request {
                     index: w.key.index,
@@ -511,7 +524,11 @@ impl DevelopQueue {
             return;
         };
         let id = job_id(&want);
-        if !abandoned || self.closed || self.pending.iter().any(|(_, w)| job_id(w) == id) {
+        if !abandoned {
+            self.done.push(id);
+            return;
+        }
+        if self.closed || self.pending.iter().any(|(_, w)| job_id(w) == id) {
             return;
         }
         let Some(place) = self.wanted.iter().position(|j| *j == id) else {
@@ -539,6 +556,7 @@ impl DevelopQueue {
         self.closed = true;
         self.pending.clear();
         self.wanted.clear();
+        self.done.clear();
     }
 
     pub fn is_closed(&self) -> bool {
@@ -1428,6 +1446,45 @@ mod worker_tests {
         q.replace(vec![w(3, false, true)], 2);
         assert!(q.next().is_none());
         q.finish(true);
+        assert!(q.next().is_none());
+    }
+
+    #[test]
+    fn a_finished_develop_is_not_queued_again_by_the_next_batch() {
+        let mut q = DevelopQueue::default();
+        let (a, b) = (w(1, false, true), w(2, false, true));
+        q.replace(vec![a.clone()], 1);
+        q.next().unwrap();
+        q.finish(false);
+        q.replace(vec![a, b], 2);
+        assert_eq!(q.next().unwrap().1.key.index, 2);
+        assert!(q.next().is_none());
+    }
+
+    #[test]
+    fn a_finished_develop_unlisted_for_a_batch_runs_again_when_wanted() {
+        let mut q = DevelopQueue::default();
+        let (a, b) = (w(1, false, true), w(2, false, true));
+        q.replace(vec![a.clone()], 1);
+        q.next().unwrap();
+        q.finish(false);
+        q.replace(vec![b], 2); // a is pruned from `done`
+        assert_eq!(q.next().unwrap().1.key.index, 2);
+        q.finish(false);
+        q.replace(vec![a], 3);
+        assert_eq!(q.next().unwrap().1.key.index, 1);
+    }
+
+    #[test]
+    fn a_finished_develop_stays_done_across_batches_that_list_it() {
+        let mut q = DevelopQueue::default();
+        let (a, b) = (w(1, false, true), w(2, false, true));
+        q.replace(vec![a.clone()], 1);
+        q.next().unwrap();
+        q.finish(false);
+        q.replace(vec![a.clone()], 2);
+        q.replace(vec![a, b], 3);
+        assert_eq!(q.next().unwrap().1.key.index, 2);
         assert!(q.next().is_none());
     }
 
