@@ -92,7 +92,7 @@ Test fixtures used from `culler` tests: `culler-core/tests/fixtures/synthetic_ba
   - `pub fn raw_ext(shot: &Shot) -> String`: the RAW's extension, lower-case, `"raw"` when there is none.
 - Produces (main.rs): `LoupeShown { index, source: Source, zoomed, painted: bool, showing_full, full_keep: Vec<CacheKey> }` (`path` → `source`).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 In `pipeline.rs` `cache_tests`, translate the three existing LRU tests to keys (`k(i, C)`), then add:
 
@@ -232,16 +232,16 @@ fn on_raw_key_matrix() {
 
 Update `hud_text_reports_raw_state_and_shown_filename`: a RAF-only shot with `show_raw = false` now reports `showing_raw == false` (camera preview), filename `DSCF1.RAF`. Add the RAF-only `show_raw = true` row: `showing_raw == true`.
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `cargo test -p culler` (cargo takes a single test-name filter, so run the whole crate).
 Expected: compile errors (`Source`, `CacheKey`, `Want`, `peek`, `request_for`, `wants` undefined).
 
-- [ ] **Step 3: Implement the keyed types and caches in `pipeline.rs`**
+- [x] **Step 3: Implement the keyed types and caches in `pipeline.rs`**
 
 `LruCache` and `FullCache` swap `usize` / `(usize, PathBuf)` for `CacheKey`, with the same eviction and byte accounting. Rewrite their doc comments (`FullCache` is "keyed by (index, source)": a RAF's camera preview and its develop share one path). `Delivery`/`Shown`/`should_paint` swap `path` for `source` with the same rules (`shown` = index and source match). `full_keep` and `cache_full` take keys.
 
-- [ ] **Step 4: Implement routing in `ui.rs`**
+- [x] **Step 4: Implement routing in `ui.rs`**
 
 - `request_for`: `Developed` (the RAW path) when `show_raw && !develop_failed` and the shot's RAW extension passes `preview_supported`. Otherwise `Camera` with `shot.display_path()` (the JPEG, else the RAW's preview).
 - `wants`: emits, in this order:
@@ -254,7 +254,7 @@ Expected: compile errors (`Source`, `CacheKey`, `Want`, `peek`, `request_for`, `
 - `hud_text` keeps its signature for now and reads its source from `request_for(shot, show_raw, false)`: `filename` is that path's file name, `showing_raw` is `source == Developed`.
 - Delete `Showing`, `showing`, `decode_path`, `current_dims` and `raw_previewable`'s RAF-only doc; keep a private supported-RAW helper if it reads better.
 
-- [ ] **Step 5: Wire `main.rs`**
+- [x] **Step 5: Wire `main.rs`**
 
 - `LoupeShown.path` → `source`, initial value `Source::Camera`, with `index: usize::MAX` as today.
 - `DimsMap` and `PREFETCH_N` come from `pipeline`.
@@ -271,7 +271,7 @@ Expected: compile errors (`Source`, `CacheKey`, `Want`, `peek`, `request_for`, `
 - `refresh_view`'s `thumb_for(i)` takes `get` of the shot's wanted key, else `peek` of the other source, else grey. This keeps a tile from going grey while its develop is pending.
 - The `r` arm passes `false` as `develop_failed` (Task 4 wires it).
 
-- [ ] **Step 6: Dispatch by source in the worker**
+- [x] **Step 6: Dispatch by source in the worker**
 
 The EXIF-thumbnail fast path runs only when `takes_exif_thumbnail(&job.want)`. Then:
 - `Camera`: `decode_with_source_dims` as today.
@@ -280,12 +280,12 @@ The EXIF-thumbnail fast path runs only when `takes_exif_thumbnail(&job.want)`. T
 
 `Ok(None)` (abandoned) delivers nothing. Errors keep today's handling: a placeholder only when `!thumb_first`, plus `eprintln!`. Developed jobs move to their own lane in Task 2; this arm is interim.
 
-- [ ] **Step 7: Run the tests and the gates**
+- [x] **Step 7: Run the tests and the gates**
 
 Run: `cargo test -p culler`, then `cargo test --workspace`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`.
 Expected: all pass, no warnings.
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add culler/src/pipeline.rs culler/src/ui.rs culler/src/main.rs
@@ -355,7 +355,7 @@ loop {
 
 `quiet_develop_panics`: installs a panic hook that stays silent on threads named `develop-<digits>` (the pool's workers) and calls the previous hook everywhere else. Caught rawler panics already reach the user as `DecodeError::Decode("RAW decode panicked: …")`. A half-length ARW otherwise prints thousands of `panicked at` lines (Part 1 deferred minor T3 M6). `is_develop_pool_thread` is true only for `develop-` followed by one or more ASCII digits, so it is false for `develop-lane`: a real bug there must still print.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `w(index, full, thumb_first)` builds a `Developed` `Want` for `/s/<index>.RAF`, `Fit(1600, 1000)` or `Full`.
 
@@ -397,23 +397,23 @@ fn replace_drops_what_the_new_batch_no_longer_wants() {
 - `lane_develops_fit_then_full_in_order`: `Pipeline::spawn(1, …)` with a channel; `submit_develops(vec![dng Fit (0,D), dng Full (0,D)])`. Two results arrive, Fit then Full, both `source == Developed`, `source_dims == Some((148, 224))`, and the Full image is 148×224.
 - Update Task 1's `one_path_two_sources_two_dims` to send the `Developed` want through `submit_develops`.
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `cargo test -p culler`
 Expected: compile errors (`DevelopQueue`, `job_id`, `run_develop`, `submit_develops`, `is_develop_pool_thread` undefined).
 
-- [ ] **Step 3: Implement `DevelopQueue`, `run_develop`, the lane thread, `submit_develops`, `Drop`, the panic hook; remove the worker's `Developed` arm**
+- [x] **Step 3: Implement `DevelopQueue`, `run_develop`, the lane thread, `submit_develops`, `Drop`, the panic hook; remove the worker's `Developed` arm**
 
-- [ ] **Step 4: Route by source in `request_current`; install the hook**
+- [x] **Step 4: Route by source in `request_current`; install the hook**
 
 `let (develops, camera): (Vec<_>, Vec<_>) = ui::wants(&s, &ctx).into_iter().partition(|w| w.key.source == Source::Developed);` Enqueue each `camera` want in order, then `pipeline.submit_develops(develops)` on every call: JPEG mode sends an empty batch, which is what abandons a running develop. `main()` calls `pipeline::quiet_develop_panics()` first.
 
-- [ ] **Step 5: Run the tests and the gates**
+- [x] **Step 5: Run the tests and the gates**
 
 Run: `cargo test -p culler`, then the three gates.
 Expected: all pass.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add culler/src/pipeline.rs culler/src/main.rs
@@ -455,7 +455,7 @@ git commit -m "feat(ui): develop RAWs on their own lane, current shot first"
     - `has_raw` and `raw_only` are unchanged.
   - Slint: `AppWindow`'s `in property <bool> hud-raw-pending`, `HudTopLeft`'s `in property <bool> raw-pending`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 // pipeline.rs full_cache_tests. New helpers, index 5 throughout: at5(source, painted, zoomed, showing_full) -> Shown;
@@ -559,14 +559,14 @@ fn filename_follows_painted_source() {
 
 Update the other `hud_text` callers in tests to `(…, Source::Camera, None)` (or the matching sources for the RAW rows).
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `cargo test -p culler`
 Expected: compile errors (`Up`, `up`, `layout_source`, `Shown.painted`, the new `hud_text` arity).
 
-- [ ] **Step 3: Implement the paint rules and `hud_text` (pipeline.rs, ui.rs)**
+- [x] **Step 3: Implement the paint rules and `hud_text` (pipeline.rs, ui.rs)**
 
-- [ ] **Step 4: Wire `main.rs`**
+- [x] **Step 4: Wire `main.rs`**
 
 - `request_current` reads `same_shot` (index), `same` (index and source) and the previous `painted`/`showing_full`, then computes `up(…)`.
   - Not the same shot: `painted = None`, `showing_full = false`.
@@ -579,7 +579,7 @@ Expected: compile errors (`Up`, `up`, `layout_source`, `Shown.painted`, the new 
 - `relayout`/`zoom_frame`: `CacheKey { index: sh.index, source: layout_source(sh.source, sh.painted) }`.
 - `refresh_view`: `wanted` = `request_for(&s.shots[s.current], show_raw, false).1` (Task 4 passes the real failure flag); `painted` = `shown.painted` when `shown.index == s.current`, else `None`. Push `h.raw_pending` with `app.set_hud_raw_pending`.
 
-- [ ] **Step 5: The badges (`hud.slint`, `app.slint`)**
+- [x] **Step 5: The badges (`hud.slint`, `app.slint`)**
 
 Add `hud-raw-pending` to `AppWindow` and pass it to `HudTopLeft`'s `raw-pending`. In `HudTopLeft`, replace the single badge with two:
 - The amber `RAW ONLY` badge, `if root.raw-only`, styled as today.
@@ -590,12 +590,12 @@ Add `hud-raw-pending` to `AppWindow` and pass it to `HudTopLeft`'s `raw-pending`
 
 Update the badge comment to the four states. `cargo build -p culler` compiles the `.slint` files. The new badge states can't be seen without key injection: their visual check is a PR open item (Task 5 lists it).
 
-- [ ] **Step 6: Run the tests and the gates**
+- [x] **Step 6: Run the tests and the gates**
 
 Run: `cargo test -p culler`, then the three gates.
 Expected: all pass.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add culler/src/pipeline.rs culler/src/ui.rs culler/src/main.rs culler/ui/app.slint culler/ui/hud.slint
@@ -636,7 +636,7 @@ The hop, for a `develop_failed` result:
 
 The `develop-failed` handler runs `request_current(); refresh_view();`. The shot now routes to `Camera`, whose image is in the cache, so it paints at once, and the HUD shows a dim badge.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 // pipeline.rs worker_tests
@@ -686,14 +686,14 @@ fn failed_shot_routes_to_camera_and_develops_carry_a_fallback() {
 }
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `cargo test -p culler`
 Expected: compile errors (`fallback`, `develop_failed`, `DevelopFailures` undefined).
 
-- [ ] **Step 3: Implement the fallback, `DevelopFailures`, and `wants`' `fallback` (pipeline.rs, ui.rs)**
+- [x] **Step 3: Implement the fallback, `DevelopFailures`, and `wants`' `fallback` (pipeline.rs, ui.rs)**
 
-- [ ] **Step 4: Wire `main.rs` and `app.slint`**
+- [x] **Step 4: Wire `main.rs` and `app.slint`**
 
 - `let failures = Arc::new(Mutex::new(ui::DevelopFailures::default()));` is created in `build_culling_ui` next to `dims`, before the `Pipeline::spawn` hop, so it lasts one folder (indices are only stable within one). It is shared by the hop (record), `request_current`, `refresh_view` and the `r` arm.
 - `request_current`'s `failed` closure, `refresh_view`'s `request_for` calls (the HUD's wanted source and each filmstrip tile's key) and the `r` arm read it, replacing the `false` placeholders of Tasks 1 and 3.
@@ -701,12 +701,12 @@ Expected: compile errors (`fallback`, `develop_failed`, `DevelopFailures` undefi
 - The `r` arm passes `failures.lock().unwrap().failed(cur)` to `on_raw_key`. It keeps calling `show_toast(o.toast)` after `request_current`/`refresh_view`, so the `r` toast is the one that shows.
 - Register `app.on_develop_failed(…)` after `refresh_view` exists.
 
-- [ ] **Step 5: Run the tests and the gates**
+- [x] **Step 5: Run the tests and the gates**
 
 Run: `cargo test -p culler`, then the three gates.
 Expected: all pass.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add culler/src/pipeline.rs culler/src/ui.rs culler/src/main.rs culler/ui/app.slint
@@ -727,7 +727,7 @@ git commit -m "feat(ui): fall back to the camera image when a RAW won't develop"
 - Consumes: Tasks 1–4 behaviour (for the docs).
 - Produces: `THIRD_PARTY_LICENSES.md` at the repo root, shipped in the Linux tarball, in `FastCull.app/Contents/Resources/` and at the root of the `.dmg`.
 
-- [ ] **Step 1: Write and run the notice generator**
+- [x] **Step 1: Write and run the notice generator**
 
 `scripts/third-party-licenses.py` uses the Python standard library only, so it runs as `python3 -I`. It writes Markdown to stdout and warnings to stderr:
 1. For each of `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`, it runs `cargo metadata --format-version 1 --filter-platform <triple>` (not `--offline`: the macOS graph may need a crates.io fetch, which the run notes allow).
@@ -750,14 +750,14 @@ Expected:
 - no licence warning on stderr; if one appears, report the crate and its licence rather than editing it away;
 - a missing-file warning gets a manual look at the crate's source dir, recorded in the report.
 
-- [ ] **Step 2: Ship the notice in the release artifacts**
+- [x] **Step 2: Ship the notice in the release artifacts**
 
 - `release.yml` Linux `Package` step: `cp README.md LICENSE THIRD_PARTY_LICENSES.md "$STAGE/"`.
 - `bundle-app.sh`: `install -m 0644 "$HERE/../../LICENSE" "$HERE/../../THIRD_PARTY_LICENSES.md" "$APP/Contents/Resources/"`, placed before the `codesign` lines (files in `Resources` are sealed by the signature).
 - `make-dmg.sh`: copy `"$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../THIRD_PARTY_LICENSES.md"` into `$staging/` beside the app.
 - Release body: one line under the platform sections. FastCull is MIT; it includes rawler (LGPL-2.1) and other open-source crates; their licences and rawler's source pointer are in `THIRD_PARTY_LICENSES.md`, in the archive and in the `.dmg`.
 
-- [ ] **Step 3: Verify the packaging as far as Linux allows**
+- [x] **Step 3: Verify the packaging as far as Linux allows**
 
 Run, from the worktree root:
 
@@ -779,7 +779,7 @@ rm -rf fastcull-v0.0.0-localcheck-x86_64-linux fastcull-v0.0.0-localcheck-x86_64
 
 Expected: both `bash -n` checks are silent; the YAML parses; the tarball lists `THIRD_PARTY_LICENSES.md`, `LICENSE` and `fastcull`; the cleanup leaves `git status` showing no stray files. The macOS `.app`/`.dmg` and the release dry-run (`workflow_dispatch`) are PR open items.
 
-- [ ] **Step 4: Update the docs**
+- [x] **Step 4: Update the docs**
 
 - `CLAUDE.md`:
   - Replace the invariant `Display source is always a JPEG (RAW shows its embedded preview; no demosaic)` with: the default view is the JPEG, or a RAW-only shot's embedded camera preview; `r` shows the RAW developed in-app by rawler (`culler-core::develop`, a fixed flat neutral look); a RAW that won't develop falls back to the camera image; no develop runs while RAW mode is off.
@@ -808,7 +808,7 @@ Expected: both `bash -n` checks are silent; the YAML parses; the tarball lists `
   - `decode.rs:283`: the RAF branch slices its embedded JPEG; other rawler RAWs take the branch below; the JPEG and RAF branches don't copy.
   - `scan.rs:4-6`: a shot needs a JPEG or a RAW whose extension rawler reads (`raw::preview_supported`), and a RAW-only stem of any such format is cullable; `scan_report`'s `raw_only` keeps stems whose RAW rawler can't read.
 
-- [ ] **Step 5: Launch check on a scratch copy (no key injection)**
+- [x] **Step 5: Launch check on a scratch copy (no key injection)**
 
 ```bash
 S=$(mktemp -d)
@@ -828,7 +828,7 @@ Expected:
 
 Look at `$S/launch.png` with the image viewer tool and describe it in the report. Never point the app at the `~/Pictures` folders themselves.
 
-- [ ] **Step 6: Gates and commits**
+- [x] **Step 6: Gates and commits**
 
 Run the three gates; set the README test count from `cargo test --workspace`.
 
@@ -839,7 +839,7 @@ git add CLAUDE.md README.md docs/specs/2026-07-08-fastcull-design.md docs/superp
 git commit -m "docs: developed RAW view, rawler license notice"
 ```
 
-- [ ] **Step 7: Report the PR open items**
+- [x] **Step 7: Report the PR open items**
 
 List these in the final report, for autopilot's PR:
 - the interactive GUI smoke checklist from spec §10, done by the user on a scratch copy of `~/Pictures/techito_dec_2026` / `~/Pictures/danse` plus CR3/NEF/ARW samples:
