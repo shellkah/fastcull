@@ -458,13 +458,16 @@ pub fn job_id(w: &Want) -> JobId {
 /// latest batch replaces the pending jobs, in priority order, and the running
 /// develop keeps going only while that batch still lists it.
 ///
-/// A develop that finished (delivered or failed) is remembered in `done` and not
-/// queued again while batches keep listing it: the delivery hop caches its result
+/// A develop that finished (delivered or failed) while the latest batch listed it
+/// is remembered in `done` and not queued again while batches keep listing it: the
+/// delivery hop caches its result
 /// on the event loop only after `finish`, so a `request_current` in that gap still
 /// sees the job as uncached and lists it. An id a batch no longer lists drops out
 /// of `done`, so a later batch wanting it runs it again. Residual: a delivered
 /// result the hop doesn't cache, while every batch keeps listing it, won't re-run
-/// (the hop caches every Fit, and a listed Full is in the keep set).
+/// (the hop caches every Fit, and a listed Full is in the keep set). A job that was
+/// unwanted when it finished never enters `done` (the hop may drop its frame), so
+/// one re-wanted before the hop caches it may develop twice.
 #[derive(Default)]
 pub struct DevelopQueue {
     /// The latest batch's job ids, in priority order.
@@ -525,7 +528,9 @@ impl DevelopQueue {
         };
         let id = job_id(&want);
         if !abandoned {
-            self.done.push(id);
+            if self.wanted.contains(&id) {
+                self.done.push(id);
+            }
             return;
         }
         if self.closed || self.pending.iter().any(|(_, w)| job_id(w) == id) {
@@ -1486,6 +1491,18 @@ mod worker_tests {
         q.replace(vec![a, b], 3);
         assert_eq!(q.next().unwrap().1.key.index, 2);
         assert!(q.next().is_none());
+    }
+
+    #[test]
+    fn a_develop_finished_after_leaving_the_batch_can_run_again() {
+        let mut q = DevelopQueue::default();
+        let (a, b) = (w(1, true, false), w(2, true, false));
+        q.replace(vec![a.clone()], 1);
+        q.next().unwrap();
+        q.replace(vec![b], 2); // a is no longer wanted
+        q.finish(false); // a finished anyway
+        q.replace(vec![a], 3);
+        assert_eq!(job_id(&q.next().unwrap().1), (k(1, D), true));
     }
 
     #[test]
