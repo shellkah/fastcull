@@ -443,8 +443,9 @@ pub fn to_slint_image(img: &DecodedImage) -> Image {
     Image::from_rgba8(buf)
 }
 
-/// Worker pool + shared generation counter. Requests stamp the current generation;
-/// stale ones are dropped at dequeue here and at delivery in `on_ready`.
+/// Worker pool + shared generation counter + the develop lane. Requests stamp the
+/// current generation; stale ones are dropped at dequeue here and at delivery in
+/// `on_ready`. The develop lane drops by key instead (`DevelopQueue`), not by generation.
 pub struct Pipeline {
     tx: Sender<DecodeRequest>,
     pub generation: Arc<AtomicU64>,
@@ -613,9 +614,18 @@ pub fn run_develop(
             // `RAW...` with nothing recorded. Not re-checked against `still_wanted`:
             // the camera decode is cheap and it is what records the failure. The
             // result is `Camera`-sourced: nothing is ever cached under `Developed`
-            // that isn't a real develop.
+            // that isn't a real develop. A `Full` want falls back at fit size
+            // (and reports that target): the hop would drop a full-size camera
+            // decode (only `Developed` is kept for a Full), and the re-route
+            // requests the camera Full on the JPEG queue anyway — so the lane
+            // never spends ~180 MB and 100+ ms on it. The fit result is cached
+            // as the camera interim.
+            let target = match w.target {
+                TargetSize::Full => TargetSize::Fit(FIT_BOX.0, FIT_BOX.1),
+                t => t,
+            };
             let camera = w.fallback.as_deref().and_then(|p| {
-                decode_with_source_dims(p, w.target)
+                decode_with_source_dims(p, target)
                     .map_err(|e| eprintln!("camera fallback {p:?} failed: {e:?}"))
                     .ok()
             });
@@ -626,7 +636,7 @@ pub fn run_develop(
             DevelopOutcome::Done(Some(DecodeResult {
                 req,
                 source: Source::Camera,
-                target: w.target,
+                target,
                 image: Arc::new(image),
                 source_dims,
                 develop_failed: true,
@@ -654,8 +664,11 @@ pub fn quiet_develop_panics() {
 }
 
 impl Pipeline {
-    /// Spawn `workers` decode threads. `on_ready` runs on a worker thread; it should
-    /// re-check staleness and marshal onto the event loop via `invoke_from_event_loop`.
+    /// Spawn `workers` decode threads plus the `develop-lane` thread. `on_ready` runs
+    /// on a worker thread or on the lane thread; it should re-check staleness and
+    /// marshal onto the event loop via `invoke_from_event_loop`. It may still run
+    /// after `Drop` closed the lane (a develop already past its last checkpoint):
+    /// the hop's `weak.upgrade()` drops that result.
     pub fn spawn<F>(workers: usize, on_ready: F) -> Self
     where
         F: Fn(DecodeResult) + Send + Sync + 'static,
@@ -1745,6 +1758,30 @@ mod worker_tests {
         };
         assert_eq!((r.req.index, r.source, r.develop_failed), (4, C, true));
         assert_eq!(r.source_dims, Some((80, 120))); // the JPEG's oriented size: a real image, not a placeholder
+    }
+
+    #[test]
+    fn failed_full_develop_falls_back_at_fit_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("S.NEF");
+        std::fs::write(&bad, b"not a raw at all").unwrap();
+        let want = Want {
+            key: k(4, D),
+            path: bad,
+            target: TargetSize::Full,
+            thumb_first: false,
+            fallback: Some(fixture("orientation_6.jpg")),
+        };
+        let req = Request {
+            index: 4,
+            generation: 1,
+        };
+        let DevelopOutcome::Done(Some(r)) = run_develop(req, &want, &|| true) else {
+            panic!("expected a fallback image")
+        };
+        assert_eq!(r.target, TargetSize::Fit(FIT_BOX.0, FIT_BOX.1));
+        assert_eq!((r.source, r.develop_failed), (C, true));
+        assert_eq!(r.source_dims, Some((80, 120)));
     }
 
     #[test]
